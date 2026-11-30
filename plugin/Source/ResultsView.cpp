@@ -286,6 +286,99 @@ void curve (Plot& p, const measure::Results& r)
 }
 } // namespace plots
 
+namespace
+{
+juce::String msText (const std::optional<double>& ms)
+{
+    return ms ? juce::String (*ms, 1) + " ms" : juce::String ("none");
+}
+
+Plot::Series trackSeries (const measure::Results::Track& t)
+{
+    Plot::Series s { {}, juce::Colour (0xffff9933), {}, false };
+
+    for (size_t i = 0; i < t.seconds.size(); ++i)
+        s.points.push_back ({ t.seconds[i], t.db[i] });
+
+    return s;
+}
+
+// A dB axis that holds the track, at least `span` dB high, with ticks every `step`.
+void dbAxisFor (Plot& p, const std::vector<double>& db, double step, double span)
+{
+    auto lo = 0.0, hi = 0.0;
+
+    for (const auto v : db)
+    {
+        lo = std::min (lo, std::max (v, -100.0));
+        hi = std::max (hi, v);
+    }
+
+    niceRange (lo, hi, step, span);
+    p.yMin = lo;
+    p.yMax = hi;
+    p.yTicks = ticksBetween (lo, hi, step);
+    p.yTickText = [] (double v) { return (v > 0.0 ? "+" : "") + juce::String (v, std::abs (v - std::round (v)) > 1e-6 ? 1 : 0); };
+}
+} // namespace
+
+namespace plots
+{
+void steps (Plot& p, const measure::Results& r)
+{
+    p.clear();
+    p.title = "Steps -40, -10, -40 dBFS (1 kHz): gain against before";
+    p.yLabel = "dB";
+    p.xLabel = "seconds";
+    p.xMin = 0.0;
+    p.xMax = 2.0;
+    p.xTicks = ticksBetween (0.0, 2.0, 0.25);
+    p.xTickText = [] (double v) { return juce::String (v, 2); };
+    dbAxisFor (p, r.steps.db, 3.0, 12.0);
+    p.series.push_back (trackSeries (r.steps));
+    p.note = "attack " + msText (r.attackMs) + ", release " + msText (r.releaseMs);
+}
+
+void afterLoud (Plot& p, const measure::Results& r)
+{
+    p.clear();
+    p.title = "A soft note (-30 dBFS) after 1 s at 0 dBFS: gain against alone";
+    p.yLabel = "dB";
+    p.xLabel = "seconds after the loud part";
+    p.xMin = 0.0;
+    p.xMax = 1.0;
+    p.xTicks = ticksBetween (0.0, 1.0, 0.1);
+    p.xTickText = [] (double v) { return juce::String (v, 1); };
+    dbAxisFor (p, r.afterLoud.db, 0.5, 2.0);
+    p.series.push_back (trackSeries (r.afterLoud));
+    p.note = "back with " + msText (r.recoveryMs) + "; THD " + juce::String (r.afterLoudThdPercent, 2) + "% (alone "
+           + juce::String (r.aloneThdPercent, 2) + "%)";
+}
+
+void gate (Plot& p, const measure::Results& r)
+{
+    p.clear();
+    p.title = "Gate: gain at 1 kHz against the gain at -30 dBFS";
+    p.yLabel = "dB";
+    p.xLabel = "input level, dBFS (peak)";
+    p.xMin = -100.0;
+    p.xMax = -30.0;
+    p.xTicks = ticksBetween (-100.0, -30.0, 10.0);
+    p.xTickText = [] (double v) { return juce::String (juce::roundToInt (v)); };
+    dbAxisFor (p, r.gateGainDb, 10.0, 40.0);
+
+    Plot::Series s { {}, juce::Colour (0xffff9933), {}, false };
+
+    for (size_t i = 0; i < r.gateLevelsDb.size(); ++i)
+        s.points.push_back ({ r.gateLevelsDb[i], std::max (r.gateGainDb[i], p.yMin) });
+
+    p.series.push_back (std::move (s));
+    p.note = r.gateClosedAtDb ? "closed at " + juce::String (*r.gateClosedAtDb, 0) + ", open at "
+                                    + juce::String (*r.gateOpenAtDb, 0) + " dBFS"
+                              : juce::String ("no gate");
+}
+} // namespace plots
+
 ResultsView::ResultsView()
 {
     numbers.setMultiLine (true);
@@ -298,6 +391,20 @@ ResultsView::ResultsView()
     harmonicsTab.addAndMakeVisible (harmonicsHz);
     harmonicsTab.addAndMakeVisible (harmonicsLevel);
     harmonicsTab.addAndMakeVisible (harmonicsPlot);
+    memoryChoice.addItem ("Steps (attack, release)", 1);
+    memoryChoice.addItem ("After loud (bias shift, sag)", 2);
+    memoryChoice.addItem ("Gate", 3);
+    memoryChoice.setSelectedId (1, juce::dontSendNotification);
+    memoryChoice.onChange = [this] { showMemory(); };
+    memoryTab.addAndMakeVisible (memoryChoice);
+    memoryTab.addAndMakeVisible (memoryPlot);
+    memoryTab.onResize = [this]
+    {
+        auto area = memoryTab.getLocalBounds();
+        memoryChoice.setBounds (area.removeFromTop (30).reduced (4).removeFromLeft (240));
+        memoryPlot.setBounds (area);
+    };
+
     harmonicsTab.onResize = [this]
     {
         auto area = harmonicsTab.getLocalBounds();
@@ -316,6 +423,7 @@ ResultsView::ResultsView()
     tabs.addTab ("THD", tabColour, &thdPlot, false);
     tabs.addTab ("Harmonics", tabColour, &harmonicsTab, false);
     tabs.addTab ("Curve", tabColour, &curvePlot, false);
+    tabs.addTab ("Memory", tabColour, &memoryTab, false);
     tabs.addTab ("Numbers", tabColour, &numbers, false);
     tabs.setCurrentTabIndex (numbersTab);
     addAndMakeVisible (tabs);
@@ -365,6 +473,7 @@ void ResultsView::setResults (std::shared_ptr<const measure::Results> newResults
     harmonicsHz.setSelectedId (1000, juce::dontSendNotification);
     harmonicsLevel.setSelectedId (1000, juce::dontSendNotification);  // 0 dBFS
     showHarmonics();
+    showMemory();
 
     if (tabs.getCurrentTabIndex() == numbersTab)
         tabs.setCurrentTabIndex (0);
@@ -378,6 +487,21 @@ void ResultsView::showHarmonics()
         plots::harmonics (harmonicsPlot, *results, harmonicsHz.getSelectedId(), harmonicsLevel.getSelectedId() - 1000);
 
     harmonicsPlot.repaint();
+}
+
+void ResultsView::showMemory()
+{
+    if (results != nullptr)
+    {
+        if (memoryChoice.getSelectedId() == 1)
+            plots::steps (memoryPlot, *results);
+        else if (memoryChoice.getSelectedId() == 2)
+            plots::afterLoud (memoryPlot, *results);
+        else
+            plots::gate (memoryPlot, *results);
+    }
+
+    memoryPlot.repaint();
 }
 
 void ResultsView::resized()

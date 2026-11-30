@@ -71,6 +71,31 @@ struct Results
 
     std::vector<LevelSweep> levelSweeps;       // 100 Hz, 1 kHz, 3 kHz
 
+    // Memory: how the plugin changes over time. A 1 kHz tone; its gain is read in windows of 2 periods (2 ms), every
+    // 0.5 ms. The window 5 ms after a level change is the "at once" value (a plain filter's ringing has died away by
+    // then); a time is from there to 63% of the rest of the change (1 - 1/e), so a change like exp (-t / tau) reads
+    // exactly tau. Changes faster than about 3 ms count as "at once".
+    struct Track
+    {
+        std::vector<double> seconds, db;
+    };
+
+    // Steps: -40 dBFS for 0.5 s, -10 dBFS for 0.5 s, -40 dBFS for 1 s. Gain against the quiet gain before the step.
+    Track steps;
+    double stepUpInstantDb = 0.0, stepUpSettledDb = 0.0;      // just after the step up; at the end of the loud part
+    double stepDownInstantDb = 0.0, stepDownSettledDb = 0.0;  // just after the step down; at the end
+    std::optional<double> attackMs, releaseMs;                // only when the gain moves 0.5 dB or more after the step
+
+    // After loud: the soft tone (-30 dBFS) alone, and right after 1 s at 0 dBFS. Its gain against when alone.
+    Track afterLoud;
+    double afterLoudChangeDb = 0.0;                           // just after the loud part
+    double aloneThdPercent = 0.0, afterLoudThdPercent = 0.0;  // THD alone, and at 5 ms after the loud part (2 ms)
+    std::optional<double> recoveryMs;                         // only when the change is 0.1 dB or more
+
+    // Gate: 1 kHz from -100 to -30 dBFS in 2 dB steps; gain against the gain at -30 dBFS.
+    std::vector<double> gateLevelsDb, gateGainDb;
+    std::optional<double> gateClosedAtDb, gateOpenAtDb;       // the last level 20 dB down, and the next one up
+
     // Input-to-output curve: 2 periods of a 50 Hz sine at 0 dBFS, lined up by the latency.
     std::vector<float> curveIn, curveOut;
     // The biggest gap between the falling and the rising half, / output peak. Up to about one sample step
@@ -89,6 +114,10 @@ Results run (juce::AudioProcessor& plugin, const Settings& settings, const std::
 // The level sweep's input levels and frequencies.
 std::vector<double> levelSweepDbs();
 inline const std::vector<double> levelSweepHz { 100.0, 1000.0, 3000.0 };
+
+// The memory tests' tone, and the gate test's levels (-100 to -30 dBFS in 2 dB steps).
+inline constexpr double memoryHz = 1000.0;
+std::vector<double> gateLevels();
 
 // The response sweep's levels, dBFS peak. -40 is the small-signal one; the last (loudest) one is used for the EQ split.
 inline const std::vector<double> responseLevelsDb { -60.0, -40.0, -20.0, -10.0, 0.0 };

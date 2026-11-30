@@ -136,6 +136,16 @@ void setParameter (juce::AudioProcessor& p, const juce::String& name, float norm
         check (false, "Test FX has no parameter " + name);
 }
 
+// Test FX's Mode by its name (as in TestFxProcessor.cpp). A choice reaches the plugin as index / (choices - 1).
+void setMode (juce::AudioProcessor& p, const juce::String& name)
+{
+    const juce::StringArray modes { "Gain", "EQ", "Clip", "EQ clip EQ", "Compressor", "Gate", "Bias shift" };
+    if (! modes.contains (name))
+        check (false, "Test FX has a mode " + name);
+
+    setParameter (p, "Mode", (float) modes.indexOf (name) / (float) (modes.size() - 1));
+}
+
 // Test FX's EQ, exactly: the same filter designs as in TestFxProcessor.cpp, their magnitude in dB.
 double testFxEqDb (double hz, double sampleRate)
 {
@@ -677,7 +687,7 @@ int main (int argc, char* argv[])
             setParameter (*testFx, "Gain", 0.5f);  // 0 dB
             setParameter (*testFx, "Latency", 0.0f);
             setParameter (*testFx, "Report latency", 1.0f);
-            setParameter (*testFx, "Mode", 1.0f / 3.0f);  // EQ (Mode: Gain, EQ, Clip, EQ clip EQ = 0, 1/3, 2/3, 1)
+            setMode (*testFx, "EQ");
             play (inspector);
 
             measure::Results eq48;
@@ -768,7 +778,7 @@ int main (int argc, char* argv[])
             }
 
             std::cout << "Measure: Clip (clip (4 x input) at +-0.5)\n";
-            setParameter (*testFx, "Mode", 2.0f / 3.0f);  // Clip
+            setMode (*testFx, "Clip");
             play (inspector);
             const auto clip = inspector.measureNow ({}, nullptr);
 
@@ -841,7 +851,7 @@ int main (int argc, char* argv[])
                        + " dB: \"any EQ is after the clipping\" (expected at least 3, below 1)");
 
             std::cout << "Measure: EQ clip EQ (that EQ, clip (4 x), low-pass 3 kHz): where is the EQ?\n";
-            setParameter (*testFx, "Mode", 1.0f);  // EQ clip EQ
+            setMode (*testFx, "EQ clip EQ");
             play (inspector);
             const auto split = inspector.measureNow ({}, nullptr);
             {
@@ -889,6 +899,88 @@ int main (int argc, char* argv[])
                            + juce::String (testFxEqDb (200.0, rate) - testFxEqDb (1000.0, rate), 2) + ")");
             }
 
+            std::cout << "Measure: memory\n";
+            for (const auto* m : std::initializer_list<const measure::Results*> { &eq48, &clip })
+                check (! m->attackMs && ! m->releaseMs && ! m->recoveryMs && ! m->gateClosedAtDb
+                           && std::abs (m->stepUpSettledDb - m->stepUpInstantDb) < 0.05,
+                       juce::String (m == &clip ? "Clip" : "EQ") + ": the step changes the gain at once ("
+                           + juce::String (m->stepUpInstantDb, 2) + " dB) and it stays (" + juce::String (m->stepUpSettledDb, 2)
+                           + " dB): no attack, release, change after loud, or gate");
+
+            setMode (*testFx, "Compressor");
+            play (inspector);
+            const auto comp = inspector.measureNow ({}, nullptr);
+            {
+                // -10 dBFS peak = power 0.05 = -13.01 dB RMS: 9.99 dB over the threshold, 3/4 of it taken off.
+                const auto reduction = 0.75 * (10.0 * std::log10 (0.5 * 0.1) + 23.0);
+                check (std::abs (comp.stepUpSettledDb + reduction) < 0.05,
+                       "Compressor: at -10 dBFS the gain settles at " + juce::String (comp.stepUpSettledDb, 3) + " dB (expected "
+                           + juce::String (-reduction, 3) + ")");
+                // The release from 5 ms after the step down (reduction R e^(-0.005 / 0.2)) to 63% of the way to where it
+                // is after 1 s (R e^(-0.97 / 0.2): not quite 0 yet), so a little under 200 ms.
+                const auto atOnce = reduction * std::exp (-0.005 / 0.2), after1s = reduction * std::exp (-0.97 / 0.2);
+                const auto release = 200.0 * std::log (atOnce / (atOnce - (1.0 - std::exp (-1.0)) * (atOnce - after1s)));
+                check (comp.attackMs && std::abs (*comp.attackMs - 10.0) < 0.5 && comp.releaseMs
+                           && std::abs (*comp.releaseMs - release) < 1.0,
+                       "Compressor: attack " + (comp.attackMs ? juce::String (*comp.attackMs, 2) : juce::String ("none"))
+                           + " ms, release " + (comp.releaseMs ? juce::String (*comp.releaseMs, 1) : juce::String ("none"))
+                           + " ms (expected 10 and " + juce::String (release, 1) + ": time constants 10 and 200 ms)");
+            }
+
+            setMode (*testFx, "Gate");
+            play (inspector);
+            const auto gate = inspector.measureNow ({}, nullptr);
+            check (gate.gateClosedAtDb && *gate.gateClosedAtDb == -58.0 && gate.gateOpenAtDb && *gate.gateOpenAtDb == -56.0
+                       && gate.gateGainDb.front() < -60.0,
+                   "Gate: 20 dB or more down at " + (gate.gateClosedAtDb ? juce::String (*gate.gateClosedAtDb, 0) : juce::String ("none"))
+                       + " dBFS, open at " + (gate.gateOpenAtDb ? juce::String (*gate.gateOpenAtDb, 0) : juce::String ("none"))
+                       + ", at -100 dBFS " + juce::String (gate.gateGainDb.front(), 1)
+                       + " dB (it opens at -60 dB RMS = -56.99 dBFS peak: expected -58, -56, and below -60 dB)");
+
+            setMode (*testFx, "Bias shift");
+            play (inspector);
+            const auto bias = inspector.measureNow ({}, nullptr);
+            {
+                // The bias after 1 s at 0 dBFS, and where it goes with the soft tone (-0.5 x RMS), with 100 ms.
+                const auto soft = juce::Decibels::decibelsToGain (-30.0);
+                const auto b0 = -0.5 * std::sqrt (0.5), bEnd = -0.5 * std::sqrt (0.5) * soft;
+                const auto biasAt = [=] (double t) { return bEnd + (b0 - bEnd) * std::exp (-t / 0.1); };
+
+                // The soft tone's gain through tanh (4 x + b) - tanh (b): its fundamental over one period, exactly.
+                const auto gainAt = [soft] (double b)
+                {
+                    double sum = 0.0;
+
+                    for (int i = 0; i < 1000; ++i)
+                    {
+                        const auto theta = juce::MathConstants<double>::twoPi * i / 1000.0;
+                        sum += (std::tanh (4.0 * soft * std::sin (theta) + b) - std::tanh (b)) * std::sin (theta);
+                    }
+
+                    return 2.0 * sum / 1000.0 / soft;
+                };
+
+                const auto changeAt = [&] (double t) { return 20.0 * std::log10 (gainAt (biasAt (t)) / gainAt (bEnd)); };
+
+                // Like Inspector: from 5 ms after the loud part to 63% of the way back to 0.
+                const auto first = changeAt (0.005);
+                auto t = 0.005;
+
+                while (changeAt (t) < std::exp (-1.0) * first)
+                    t += 0.00001;
+
+                const auto expectedMs = 1000.0 * (t - 0.005);
+                check (std::abs (bias.afterLoudChangeDb - first) < 0.05 && bias.recoveryMs
+                           && std::abs (*bias.recoveryMs - expectedMs) < 1.0,
+                       "Bias shift: a soft note right after loud playing: gain " + juce::String (bias.afterLoudChangeDb, 3)
+                           + " dB, back with " + (bias.recoveryMs ? juce::String (*bias.recoveryMs, 1) + " ms" : juce::String ("none"))
+                           + " (expected " + juce::String (first, 3) + " dB and " + juce::String (expectedMs, 1)
+                           + " ms: the bias goes with 100 ms, the gain with about half that)");
+                check (bias.afterLoudThdPercent > 5.0 * bias.aloneThdPercent,
+                       "Bias shift: the soft note's THD right after loud " + juce::String (bias.afterLoudThdPercent, 2)
+                           + "%, alone " + juce::String (bias.aloneThdPercent, 3) + "% (expected over 5 times)");
+            }
+
             std::cout << "Save report (into a temporary folder)\n";
             {
                 check (report::defaultParent().getFileName() == "Inspector reports" && ! report::defaultParent().isAChildOf (repo),
@@ -903,11 +995,12 @@ int main (int argc, char* argv[])
                 for (const auto* name : { "report.txt", "response.csv", "response by level.csv", "levels.csv", "curve.csv",
                                           "response.png", "response by level.png", "eq split.png", "gain.png", "thd.png",
                                           "curve.png", "harmonics 100 Hz 0 dBFS.png", "harmonics 1000 Hz 0 dBFS.png",
-                                          "harmonics 3000 Hz 0 dBFS.png" })
+                                          "harmonics 3000 Hz 0 dBFS.png", "steps.csv", "after loud.csv", "gate.csv",
+                                          "steps.png", "after loud.png", "gate.png" })
                     if (folder.getChildFile (name).getSize() == 0)
                         missing.add (name);
 
-                check (error.isEmpty() && missing.isEmpty(), "writes all 14 files" + (missing.isEmpty() ? juce::String()
+                check (error.isEmpty() && missing.isEmpty(), "writes all 20 files" + (missing.isEmpty() ? juce::String()
                                                                                                          : ", missing: " + missing.joinIntoString (", "))
                                                                  + error);
 
@@ -939,9 +1032,16 @@ int main (int argc, char* argv[])
 
                 // Set INSPECTOR_KEEP_REPORT to look at the pictures afterwards.
                 if (juce::SystemStats::getEnvironmentVariable ("INSPECTOR_KEEP_REPORT", {}).isEmpty())
+                {
                     folder.deleteRecursively();
+                }
                 else
-                    std::cout << "        (kept: " << folder.getFullPathName() << ")\n";
+                {
+                    report::save (comp, folder.getSiblingFile (folder.getFileName() + " compressor"));
+                    report::save (gate, folder.getSiblingFile (folder.getFileName() + " gate"));
+                    report::save (bias, folder.getSiblingFile (folder.getFileName() + " bias shift"));
+                    std::cout << "        (kept: " << folder.getFullPathName() << ", and with compressor, gate, bias shift)\n";
+                }
             }
 
             std::cout << "Measure: Cancel\n";

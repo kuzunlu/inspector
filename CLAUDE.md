@@ -42,7 +42,11 @@ the project.
   means Inspector is wrong. Change its numbers only on purpose, together with the checks. Today: mode -> gain ->
   delay. Mode: Gain (nothing), EQ (1st-order high-pass 200 Hz, then +6 dB peak at 1 kHz Q 1), Clip
   (clip (4 x in) at +-0.5, no oversampling), EQ clip EQ (that EQ, that clip, then a 2nd-order low-pass at 3 kHz,
-  Q 0.7071). As 0..1 values: 0, 1/3, 2/3, 1. Gain -24..+24 dB. Latency: a plain delay, 0..4800 samples, taking
+  Q 0.7071), and three with memory, all from the power over the last 1 ms (one period of 1 kHz, so no ripple):
+  Compressor (threshold -23 dB RMS, 4:1, gain reduction in dB moves with 10 ms up / 200 ms down), Gate (open above
+  -60 dB RMS, gain moves with 1 ms), Bias shift (tanh (4 x + b) - tanh (b); b goes toward -0.5 x RMS with 20 ms
+  growing / 100 ms shrinking). The checks set the mode by name (setMode): a choice reaches the plugin as
+  index / (choices - 1), so adding a mode moves every value. Gain -24..+24 dB. Latency: a plain delay, 0..4800 samples, taking
   effect at prepareToPlay; "Report latency" off hides it (to check the click). reset() clears filters and delay.
   The defaults leave the audio exactly unchanged.
   A VST3 parameter set from the host reaches the plugin with the next processed block, not before prepareToPlay.
@@ -91,8 +95,8 @@ projects. It may be used as a manual "real world" test, never in check.bat (the 
    by step. The modes still planned, eq -> clip -> eq, bias shift, compressor/sag and gate, come with step 8's
    memory tests and the fit, which need them.)
 8. Part 1 done: sweeps at -60, -40, -20, -10, 0 dBFS (tabs Levels and EQ split, "response by level.csv").
-   The rest, in parts: memory tests (steps, bursts,
-   loud-then-soft, gate), intermod, aliasing, noise floor, the Wiener-Hammerstein fit with its error in dB,
+   Part 2 done: memory (tab Memory: Steps with attack and release, After loud, Gate; steps/after loud/gate CSVs).
+   The rest, in parts: intermod, aliasing, noise floor, the Wiener-Hammerstein fit with its error in dB,
    export the fit as a custom-amp preset (to A/B it), release.ps1.
 
 ## Measuring: what was learned (keep these rules)
@@ -125,6 +129,15 @@ projects. It may be used as a manual "real world" test, never in check.bat (the 
   oversampling aliases and ripples the response by about +-0.5 dB (Test FX Clip alone: 3.8 dB spread to 10 kHz,
   0.58 dB to 3 kHz). Checked on EQ clip EQ: the guess is within 0.27 dB of the true filters from 100 Hz to 3 kHz
   (worst at 2.5 kHz, aliasing). Where even the loud sweep does not clip (below 30 Hz there), "before" goes flat.
+
+- **Memory times.** The gain over time is the 1 kHz part of 2 ms windows (2 periods: harmonics cancel), every
+  0.5 ms. "At once" is the window 5 ms after a change: a plain EQ rings for a moment when a tone suddenly changes
+  level (it read -1.3 dB in the first 2 ms, which looked like an attack). A time is from there to 63% of the rest of
+  the change, so exp (-t / tau) reads exactly tau whatever the start (checked: Test FX compressor 9.99 ms for 10;
+  release 197.3 ms, which is exactly what 200 ms gives when after 1 s it has not quite reached 0). Changes faster
+  than about 3 ms count as "at once".
+- **juce::Decibels::decibelsToGain gives exactly 0 at -100 dB and below** (its default "minus infinity"). Measure
+  uses its own gainFor (pow 10). The gate test fed pure silence at -100 dBFS before that, and 0 / 0 read as 0 dB.
 
 ## Drawing: what was learned
 

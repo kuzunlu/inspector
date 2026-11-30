@@ -3,12 +3,54 @@
 // Modes: Gain (nothing more), EQ (1st-order high-pass at 200 Hz, then a +6 dB peak at 1 kHz, Q 1),
 // Clip (clip (4 x input) at +-0.5, no oversampling), EQ clip EQ (that EQ, then that clip, then a 2nd-order low-pass
 // at 3 kHz, Q 0.7071). The defaults leave the audio exactly unchanged.
+// Modes with memory, all from the power over the last 1 ms (one period of 1 kHz: no ripple for the checks' tones):
+//   Compressor: threshold -23 dB RMS, ratio 4; the gain reduction (dB) moves with 10 ms when it grows (attack) and
+//               200 ms when it shrinks (release).
+//   Gate:       open (gain 1) above -60 dB RMS, closed (0) below; the gain moves with 1 ms.
+//   Bias shift: tanh (4 x + b) - tanh (b), where b moves toward -0.5 x RMS with 20 ms when it grows and 100 ms when
+//               it shrinks: after loud playing the curve is off-centre for a while, like a tube stage's bias.
 
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_dsp/juce_dsp.h>
 
 namespace
 {
+// The power (mean of x^2) over the last 1 ms.
+struct Power
+{
+    std::vector<double> squares;
+    size_t pos = 0;
+    double sum = 0.0;
+
+    void prepare (double sampleRate)
+    {
+        squares.assign ((size_t) std::lround (0.001 * sampleRate), 0.0);
+        reset();
+    }
+
+    void reset()
+    {
+        std::fill (squares.begin(), squares.end(), 0.0);
+        pos = 0;
+        sum = 0.0;
+    }
+
+    double next (float x)
+    {
+        const auto square = (double) x * x;
+        sum += square - squares[pos];
+        squares[pos] = square;
+        pos = (pos + 1) % squares.size();
+        return std::max (sum, 0.0) / (double) squares.size();
+    }
+};
+
+// One step of a one-pole smoother with time constant `seconds`.
+double coefficient (double seconds, double sampleRate)
+{
+    return std::exp (-1.0 / (seconds * sampleRate));
+}
+
 class TestFxProcessor final : public juce::AudioProcessor
 {
 public:
@@ -23,7 +65,9 @@ public:
         addParameter (latency = new juce::AudioParameterInt (juce::ParameterID { "latency", 1 }, "Latency", 0, 4800, 0,
                                                              juce::AudioParameterIntAttributes().withLabel ("samples")));
         addParameter (mode = new juce::AudioParameterChoice (juce::ParameterID { "mode", 1 }, "Mode",
-                                                             juce::StringArray { "Gain", "EQ", "Clip", "EQ clip EQ" }, 0));
+                                                             juce::StringArray { "Gain", "EQ", "Clip", "EQ clip EQ",
+                                                                                 "Compressor", "Gate", "Bias shift" },
+                                                             0));
         addParameter (reportLatency = new juce::AudioParameterBool (juce::ParameterID { "report_latency", 1 },
                                                                     "Report latency", true));
     }
@@ -49,6 +93,14 @@ public:
         for (auto& f : lowPasses)
             f.coefficients = lowPass;
 
+        for (auto& p : powers)
+            p.prepare (sampleRate);
+
+        attack = coefficient (0.010, sampleRate);
+        release = coefficient (0.200, sampleRate);
+        gateSmooth = coefficient (0.001, sampleRate);
+        biasCharge = coefficient (0.020, sampleRate);
+        biasRelease = coefficient (0.100, sampleRate);
         reset();
     }
 
@@ -65,6 +117,11 @@ public:
 
         for (auto& f : lowPasses)
             f.reset();
+
+        for (auto& p : powers)
+            p.reset();
+
+        memory = { 0.0, 0.0 };
     }
 
     void releaseResources() override {}
@@ -109,6 +166,12 @@ public:
                     buffer.setSample (ch, i, (float) lowPasses[c].processSample (juce::jlimit (-0.5f, 0.5f, 4.0f * pre)));
                 }
             }
+        }
+        else if (mode->getIndex() >= 4)
+        {
+            for (int ch = 0; ch < channels; ++ch)
+                for (int i = 0; i < n; ++i)
+                    buffer.setSample (ch, i, withMemory ((size_t) ch, buffer.getSample (ch, i)));
         }
 
         buffer.applyGain (juce::Decibels::decibelsToGain (gainDb->get()));
@@ -172,6 +235,40 @@ public:
     }
 
 private:
+    // Compressor, Gate and Bias shift. memory[c] is the gain reduction in dB, the gate's gain, or the bias b.
+    float withMemory (size_t c, float x)
+    {
+        const auto power = powers[c].next (x);
+        const auto db = 10.0 * std::log10 (power + 1e-30);
+        auto& m = memory[c];
+
+        switch (mode->getIndex())
+        {
+            case 4:
+            {
+                const auto target = std::max (0.0, (1.0 - 1.0 / 4.0) * (db + 23.0));
+                const auto a = target > m ? attack : release;
+                m = target + (m - target) * a;
+                return (float) (x * std::pow (10.0, -m / 20.0));
+            }
+
+            case 5:
+            {
+                const auto target = db > -60.0 ? 1.0 : 0.0;
+                m = target + (m - target) * gateSmooth;
+                return (float) (x * m);
+            }
+
+            default:
+            {
+                const auto target = -0.5 * std::sqrt (power);
+                const auto a = std::abs (target) > std::abs (m) ? biasCharge : biasRelease;
+                m = target + (m - target) * a;
+                return (float) (std::tanh (4.0 * x + m) - std::tanh (m));
+            }
+        }
+    }
+
     // Owned by the AudioProcessor.
     juce::AudioParameterFloat* gainDb = nullptr;
     juce::AudioParameterInt* latency = nullptr;
@@ -182,6 +279,9 @@ private:
     juce::AudioBuffer<float> delayLine;
     int delayPos = 0;
     std::array<juce::dsp::IIR::Filter<double>, 2> highPasses, peaks, lowPasses;
+    std::array<Power, 2> powers;
+    std::array<double, 2> memory {};
+    double attack = 0.0, release = 0.0, gateSmooth = 0.0, biasCharge = 0.0, biasRelease = 0.0;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (TestFxProcessor)
 };

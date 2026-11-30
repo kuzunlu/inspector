@@ -92,6 +92,21 @@ juce::String save (const measure::Results& r, const juce::File& folder)
         }
     }
 
+    const auto trackCsv = [] (const juce::String& header, const measure::Results::Track& t)
+    {
+        auto text = header + "\n";
+
+        for (size_t i = 0; i < t.seconds.size(); ++i)
+            text << number (t.seconds[i]) << "," << number (t.db[i]) << "\n";
+
+        return text;
+    };
+
+    juce::String gate ("in_dbfs,gain_db\n");
+
+    for (size_t i = 0; i < r.gateLevelsDb.size(); ++i)
+        gate << number (r.gateLevelsDb[i]) << "," << number (r.gateGainDb[i]) << "\n";
+
     juce::String curve ("in,out\n");
 
     for (size_t i = 0; i < r.curveIn.size(); ++i)
@@ -101,14 +116,20 @@ juce::String save (const measure::Results& r, const juce::File& folder)
            && folder.getChildFile ("response.csv").replaceWithText (response)
            && folder.getChildFile ("response by level.csv").replaceWithText (byLevel)
            && folder.getChildFile ("levels.csv").replaceWithText (levels)
-           && folder.getChildFile ("curve.csv").replaceWithText (curve);
+           && folder.getChildFile ("curve.csv").replaceWithText (curve)
+           && folder.getChildFile ("steps.csv").replaceWithText (trackCsv ("seconds,gain_db", r.steps))
+           && folder.getChildFile ("after loud.csv").replaceWithText (trackCsv ("seconds_after_loud,change_db", r.afterLoud))
+           && folder.getChildFile ("gate.csv").replaceWithText (gate);
 
     ok = ok && savePicture (folder.getChildFile ("response.png"), [&r] (Plot& p) { plots::response (p, r); })
             && savePicture (folder.getChildFile ("response by level.png"), [&r] (Plot& p) { plots::levels (p, r); })
             && savePicture (folder.getChildFile ("eq split.png"), [&r] (Plot& p) { plots::eqSplit (p, r); })
             && savePicture (folder.getChildFile ("gain.png"), [&r] (Plot& p) { plots::gain (p, r); })
             && savePicture (folder.getChildFile ("thd.png"), [&r] (Plot& p) { plots::thd (p, r); })
-            && savePicture (folder.getChildFile ("curve.png"), [&r] (Plot& p) { plots::curve (p, r); });
+            && savePicture (folder.getChildFile ("curve.png"), [&r] (Plot& p) { plots::curve (p, r); })
+            && savePicture (folder.getChildFile ("steps.png"), [&r] (Plot& p) { plots::steps (p, r); })
+            && savePicture (folder.getChildFile ("after loud.png"), [&r] (Plot& p) { plots::afterLoud (p, r); })
+            && savePicture (folder.getChildFile ("gate.png"), [&r] (Plot& p) { plots::gate (p, r); });
 
     for (const auto& sweep : r.levelSweeps)
         ok = ok && savePicture (folder.getChildFile ("harmonics " + juce::String (juce::roundToInt (sweep.hz)) + " Hz 0 dBFS.png"),
