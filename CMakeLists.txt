@@ -56,6 +56,7 @@ target_compile_definitions(Inspector
         JUCE_WEB_BROWSER=0
         JUCE_USE_CURL=0
         JUCE_VST3_CAN_REPLACE_VST2=0
+        JUCE_PLUGINHOST_VST3=1
         "INSPECTOR_VERSION=\"${INSPECTOR_VERSION_TEXT}\"")
 
 target_link_libraries(Inspector
@@ -100,20 +101,24 @@ target_link_libraries(InspectorTestFx
         juce::juce_recommended_config_flags
         juce::juce_recommended_warning_flags)
 
-# Test program: loads Inspector Test FX like a DAW does and checks what Inspector measures on it.
+# Test program: Inspector's own code (built in), driven like a DAW does, loading Inspector Test FX.
 juce_add_console_app(AnalyzerTest
     VERSION ${INSPECTOR_VERSION_NUMBER}
     PRODUCT_NAME "Analyzer Test")
 
 target_sources(AnalyzerTest
     PRIVATE
+        plugin/Source/PluginEditor.cpp
+        plugin/Source/PluginProcessor.cpp
         tests/AnalyzerTest.cpp)
 
 target_compile_definitions(AnalyzerTest
     PRIVATE
         JUCE_WEB_BROWSER=0
         JUCE_USE_CURL=0
-        JUCE_PLUGINHOST_VST3=1)
+        JUCE_PLUGINHOST_VST3=1
+        "JucePlugin_Name=\"Inspector\""
+        "INSPECTOR_VERSION=\"${INSPECTOR_VERSION_TEXT}\"")
 
 target_link_libraries(AnalyzerTest
     PRIVATE

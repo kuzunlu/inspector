@@ -1,5 +1,6 @@
 // Inspector Test FX: the plugin the checks measure. Its modes are simple and fixed, so the checks know exactly
-// what Inspector must find. For now it has one mode: pass the audio through unchanged.
+// what Inspector must find. For now it has one mode: a plain gain (0 dB by default = the audio passes through
+// unchanged).
 
 #include <juce_audio_processors/juce_audio_processors.h>
 
@@ -13,6 +14,9 @@ public:
                               .withInput ("Input", juce::AudioChannelSet::stereo(), true)
                               .withOutput ("Output", juce::AudioChannelSet::stereo(), true))
     {
+        addParameter (gainDb = new juce::AudioParameterFloat (juce::ParameterID { "gain_db", 1 }, "Gain",
+                                                              juce::NormalisableRange<float> (-24.0f, 24.0f), 0.0f,
+                                                              juce::AudioParameterFloatAttributes().withLabel ("dB")));
     }
 
     void prepareToPlay (double, int) override {}
@@ -28,11 +32,16 @@ public:
         return layouts.getMainInputChannelSet() == out;
     }
 
-    void processBlock (juce::AudioBuffer<float>&, juce::MidiBuffer&) override {}
+    // 0 dB is exactly 1.0f, so the default changes nothing.
+    void processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer&) override
+    {
+        buffer.applyGain (juce::Decibels::decibelsToGain (gainDb->get()));
+    }
+
     using AudioProcessor::processBlock;
 
-    juce::AudioProcessorEditor* createEditor() override             { return nullptr; }
-    bool hasEditor() const override                                 { return false; }
+    juce::AudioProcessorEditor* createEditor() override             { return new juce::GenericAudioProcessorEditor (*this); }
+    bool hasEditor() const override                                 { return true; }
 
     const juce::String getName() const override                     { return JucePlugin_Name; }
     bool acceptsMidi() const override                               { return false; }
@@ -45,10 +54,21 @@ public:
     const juce::String getProgramName (int) override                { return {}; }
     void changeProgramName (int, const juce::String&) override      {}
 
-    void getStateInformation (juce::MemoryBlock&) override          {}
-    void setStateInformation (const void*, int) override            {}
+    void getStateInformation (juce::MemoryBlock& destData) override
+    {
+        juce::MemoryOutputStream (destData, false).writeFloat (gainDb->get());
+    }
+
+    void setStateInformation (const void* data, int sizeInBytes) override
+    {
+        if (sizeInBytes >= (int) sizeof (float))
+            *gainDb = juce::MemoryInputStream (data, (size_t) sizeInBytes, false).readFloat();
+    }
 
 private:
+    juce::AudioParameterFloat* gainDb = nullptr;  // owned by the AudioProcessor
+
+
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (TestFxProcessor)
 };
 } // namespace

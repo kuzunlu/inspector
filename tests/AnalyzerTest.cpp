@@ -1,10 +1,10 @@
-// Inspector's checks. Loads Inspector Test FX like a DAW does and checks what comes out.
+// Inspector's checks. Loads Inspector Test FX like a DAW does, and drives Inspector's own code (built in) with it.
 // Each line says "ok" or "FAIL" with the measured number and the expected one.
 //
 //   AnalyzerTest <repo folder>     (check.bat passes it)
 
-#include <juce_audio_processors/juce_audio_processors.h>
-#include <juce_events/juce_events.h>
+#include "../plugin/Source/PluginEditor.h"
+#include "../plugin/Source/PluginProcessor.h"
 
 #include <cmath>
 #include <iostream>
@@ -48,15 +48,22 @@ std::unique_ptr<juce::AudioPluginInstance> loadTestFx (juce::AudioPluginFormatMa
     return plugin;
 }
 
-// 1 s of a 1 kHz sine at -6 dBFS, block by block, in both channels. Returns the biggest |output - input|.
-double passThroughError (juce::AudioPluginInstance& plugin)
+struct Played
 {
-    plugin.setPlayConfigDetails (2, 2, rate, block);
-    plugin.prepareToPlay (rate, block);
+    double gainDb = 0.0;           // the output's level against the input's
+    double worstDifference = 0.0;  // the biggest |output - input|
+};
+
+// 1 s of a 1 kHz sine at -6 dBFS, block by block, in both channels.
+Played play (juce::AudioProcessor& processor)
+{
+    processor.setPlayConfigDetails (2, 2, rate, block);
+    processor.prepareToPlay (rate, block);
 
     juce::AudioBuffer<float> buffer (2, block);
     juce::MidiBuffer midi;
-    double worst = 0.0;
+    double inOut = 0.0, inIn = 0.0;
+    Played result;
 
     for (int start = 0; start < (int) rate; start += block)
     {
@@ -67,17 +74,39 @@ double passThroughError (juce::AudioPluginInstance& plugin)
             buffer.setSample (1, i, x);
         }
 
-        plugin.processBlock (buffer, midi);
+        processor.processBlock (buffer, midi);
 
         for (int i = 0; i < block; ++i)
         {
             const auto x = (float) (0.5 * std::sin (2.0 * juce::MathConstants<double>::pi * 1000.0 * (start + i) / rate));
-            worst = std::max ({ worst, (double) std::abs (buffer.getSample (0, i) - x), (double) std::abs (buffer.getSample (1, i) - x) });
+
+            for (int ch = 0; ch < 2; ++ch)
+            {
+                const auto y = buffer.getSample (ch, i);
+                inOut += (double) x * y;
+                inIn += (double) x * x;
+                result.worstDifference = std::max (result.worstDifference, (double) std::abs (y - x));
+            }
         }
     }
 
-    plugin.releaseResources();
-    return worst;
+    processor.releaseResources();
+    result.gainDb = 20.0 * std::log10 (inOut / inIn);
+    return result;
+}
+
+juce::AudioProcessorParameter* findParameter (juce::AudioProcessor& processor, const juce::String& name)
+{
+    for (auto* parameter : processor.getParameters())
+        if (parameter->getName (100) == name)
+            return parameter;
+
+    return nullptr;
+}
+
+juce::String gainText (double gainDb)
+{
+    return juce::String (gainDb, 3) + " dB";
 }
 } // namespace
 
@@ -94,20 +123,108 @@ int main (int argc, char* argv[])
     const juce::File repo (juce::File::getCurrentWorkingDirectory().getChildFile (argv[1]));
     const auto testFxFile = repo.getChildFile ("build/InspectorTestFx_artefacts/Release/VST3/Inspector Test FX.vst3");
 
-    juce::AudioPluginFormatManager formats;
-    formats.addFormat (std::make_unique<juce::VST3PluginFormat>());
-
-    std::cout << "Loading Inspector Test FX\n";
-    auto testFx = loadTestFx (formats, testFxFile);
-    check (testFx != nullptr, "loads " + testFxFile.getFullPathName());
-
-    if (testFx != nullptr)
     {
-        check (testFx->getName() == "Inspector Test FX", "name: " + testFx->getName());
+        std::cout << "Inspector Test FX, loaded directly\n";
+        juce::AudioPluginFormatManager formats;
+        formats.addFormat (std::make_unique<juce::VST3PluginFormat>());
 
-        // The sine is a float before and after, so passing it through must give back exactly the same numbers.
-        const auto error = passThroughError (*testFx);
-        check (error == 0.0, "pass-through: biggest difference " + dB (error) + " (expected -inf dB)");
+        auto testFx = loadTestFx (formats, testFxFile);
+        check (testFx != nullptr, "loads " + testFxFile.getFullPathName());
+
+        if (testFx != nullptr)
+        {
+            check (testFx->getName() == "Inspector Test FX", "name: " + testFx->getName());
+
+            // The sine is a float before and after, and 0 dB is exactly 1.0f, so the numbers must stay exactly the same.
+            const auto played = play (*testFx);
+            check (played.worstDifference == 0.0,
+                   "passes through at 0 dB: biggest difference " + dB (played.worstDifference) + " (expected -inf dB)");
+        }
+    }
+
+    {
+        std::cout << "Inspector, no plugin loaded\n";
+        InspectorProcessor inspector;
+        const auto played = play (inspector);
+        check (played.worstDifference == 0.0,
+               "passes through: biggest difference " + dB (played.worstDifference) + " (expected -inf dB)");
+    }
+
+    {
+        std::cout << "Inspector loads Inspector Test FX\n";
+        InspectorProcessor inspector;
+        const auto error = inspector.loadPlugin (testFxFile);
+        auto* testFx = inspector.getPlugin();
+        check (error.isEmpty() && testFx != nullptr, "loads it" + (error.isEmpty() ? juce::String() : ": " + error));
+
+        if (testFx != nullptr)
+        {
+            check (testFx->getName() == "Inspector Test FX", "name: " + testFx->getName());
+
+            // The audio must really go through the plugin: set its Gain to -6 dB (0.375 on its -24..+24 dB range).
+            auto* gain = findParameter (*testFx, "Gain");
+            check (gain != nullptr, "has its Gain parameter");
+
+            if (gain != nullptr)
+                gain->setValue (0.375f);
+
+            const auto played = play (inspector);
+            check (std::abs (played.gainDb + 6.0) < 0.001,
+                   "the audio goes through it: gain " + gainText (played.gainDb) + " (expected -6.000 dB)");
+
+            // Like a DAW saving the project and opening it again: the same plugin, with its Gain still at -6 dB.
+            juce::MemoryBlock state;
+            inspector.getStateInformation (state);
+            InspectorProcessor restored;
+            restored.setStateInformation (state.getData(), (int) state.getSize());
+            const auto restoredName = restored.getPlugin() != nullptr ? restored.getPlugin()->getName() : juce::String ("none");
+            check (restoredName == "Inspector Test FX", "saved and loaded again: plugin " + restoredName);
+
+            if (restored.getPlugin() != nullptr)
+            {
+                const auto replayed = play (restored);
+                check (std::abs (replayed.gainDb + 6.0) < 0.001,
+                       "saved and loaded again: gain " + gainText (replayed.gainDb) + " (expected -6.000 dB)");
+            }
+
+            // The window shows the plugin's own window, and closes it before the plugin goes.
+            std::unique_ptr<juce::AudioProcessorEditor> editor (inspector.createEditorAndMakeActive());
+            auto* inspectorEditor = dynamic_cast<InspectorEditor*> (editor.get());
+            check (inspectorEditor != nullptr && inspectorEditor->getPluginEditor() != nullptr,
+                   "the window shows the plugin's window");
+
+            inspector.unloadPlugin();
+            check (inspectorEditor != nullptr && inspectorEditor->getPluginEditor() == nullptr,
+                   "Unload closes the plugin's window");
+
+            const auto unloaded = play (inspector);
+            check (unloaded.worstDifference == 0.0,
+                   "after Unload it passes through: biggest difference " + dB (unloaded.worstDifference) + " (expected -inf dB)");
+
+            inspector.loadPlugin (testFxFile);
+            check (inspectorEditor != nullptr && inspectorEditor->getPluginEditor() != nullptr,
+                   "loaded again while the window is open: the window shows it");
+
+            editor.reset();
+        }
+    }
+
+    {
+        std::cout << "Inspector opens a project whose plugin is gone\n";
+        juce::PluginDescription gone;
+        gone.name = "Gone";
+        gone.pluginFormatName = "VST3";
+        gone.fileOrIdentifier = repo.getChildFile ("build/nowhere/Gone.vst3").getFullPathName();
+
+        juce::XmlElement xml ("Inspector");
+        xml.createNewChildElement ("Plugin")->addChildElement (gone.createXml().release());
+        juce::MemoryBlock state;
+        juce::AudioProcessor::copyXmlToBinary (xml, state);
+
+        InspectorProcessor inspector;
+        inspector.setStateInformation (state.getData(), (int) state.getSize());
+        check (inspector.getPlugin() == nullptr && inspector.getLoadError().isNotEmpty(),
+               "stays empty and says why: \"" + inspector.getLoadError() + "\"");
     }
 
     std::cout << (failures == 0 ? "All passed\n" : juce::String (failures) + " failed\n");

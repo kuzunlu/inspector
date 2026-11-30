@@ -2,14 +2,16 @@
 
 #include <juce_audio_processors/juce_audio_processors.h>
 
-// Inspector: loads another plugin and measures it from the outside. For now it only passes the audio through.
+// Inspector: loads another plugin (VST3) and measures it from the outside.
+// Live audio goes through the loaded plugin; with none loaded it passes through unchanged.
 class InspectorProcessor final : public juce::AudioProcessor
 {
 public:
     InspectorProcessor();
+    ~InspectorProcessor() override;
 
-    void prepareToPlay (double, int) override {}
-    void releaseResources() override {}
+    void prepareToPlay (double sampleRate, int samplesPerBlock) override;
+    void releaseResources() override;
     bool isBusesLayoutSupported (const BusesLayout& layouts) const override;
 
     void processBlock (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
@@ -29,9 +31,35 @@ public:
     const juce::String getProgramName (int) override                { return {}; }
     void changeProgramName (int, const juce::String&) override      {}
 
-    void getStateInformation (juce::MemoryBlock&) override          {}
-    void setStateInformation (const void*, int) override            {}
+    // The loaded plugin (which one, and its own state).
+    void getStateInformation (juce::MemoryBlock& destData) override;
+    void setStateInformation (const void* data, int sizeInBytes) override;
+
+    // Message thread only. ---------------------------------------------------
+    // Loads the plugin in this .vst3 and puts it in the audio path. Returns an error text, or "" when it worked.
+    juce::String loadPlugin (const juce::File& file);
+    void unloadPlugin();
+    juce::AudioPluginInstance* getPlugin() const  { return plugin.get(); }
+    juce::String getLoadError() const             { return loadError; }  // why the saved plugin did not load again
+
+    // The .vst3 files in the normal VST3 folders. They are only found, not loaded.
+    juce::StringArray findInstalledPlugins();
 
 private:
+    juce::String loadPlugin (const juce::PluginDescription& description, const juce::MemoryBlock* state);
+    void swapPlugin (std::unique_ptr<juce::AudioPluginInstance> newPlugin, juce::AudioBuffer<float> newBuffer);
+
+    juce::AudioPluginFormatManager formats;
+    juce::PluginDescription pluginDescription;      // of the loaded plugin
+    juce::String loadError;
+
+    // The audio thread holds the lock while it uses these; swapPlugin holds it only while it swaps them.
+    juce::CriticalSection pluginLock;
+    std::unique_ptr<juce::AudioPluginInstance> plugin;
+    juce::AudioBuffer<float> pluginBuffer;           // enough channels for the plugin's inputs and outputs
+    bool prepared = false;
+    double currentRate = 48000.0;
+    int currentBlock = 512;
+
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (InspectorProcessor)
 };

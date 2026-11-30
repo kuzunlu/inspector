@@ -21,6 +21,8 @@ check.bat                                                   # EVERY check: build
 ```
 
 Clone with `git submodule update --init` to get JUCE.
+From Git Bash, call the .bat files with their full path (`cmd //c "C:\\inspector\\build.bat"`): `build.bat` alone is
+"not recognized" there.
 `C:\Python314\python.exe` (NumPy, Pillow, OpenCV) may be used for one-off measuring in the scratchpad, never in
 the project.
 
@@ -30,7 +32,9 @@ the project.
   plugin code "Insp" (never change it).
 - `testfx/Source/`: Inspector Test FX, a VST3 only for the checks (plugin code "Itfx"). Its modes are simple and
   fixed (planned: eq alone, hard clip, eq -> clip -> eq, bias-shift memory, compressor/sag, gate), so a FAIL always
-  means Inspector is wrong. Change its numbers only on purpose, together with the checks.
+  means Inspector is wrong. Change its numbers only on purpose, together with the checks. Today it has one
+  parameter, Gain (-24..+24 dB, default 0 dB = exactly unchanged): the checks use it to prove the audio really goes
+  through the loaded plugin.
 - `tests/AnalyzerTest.cpp`: the checks.
 
 custom-amp (C:\custom-amp) is NOT part of this project. It was only an example of how the user sets up and releases
@@ -49,7 +53,8 @@ projects. It may be used as a manual "real world" test, never in check.bat (the 
 
 1. Setup: git, JUCE, CMake, build.bat, check.bat, this file, .gitignore. (done)
 2. One target, VST3 + Standalone, named "Inspector". (done: passes audio through)
-3. Load a VST3 and show its editor; live audio passes through it.
+3. Load a VST3 and show its editor; live audio passes through it. (done: Load plugin menu of the normal VST3
+   folders + Browse, Unload; the state keeps the plugin and its own state)
 4. Live mode for guitar: live input-to-output curve, input and output spectrum, levels. The audio thread only copies
    input and output into a ring buffer (no allocation); the screen reads it about 30 times a second.
 5. Offline Measure (live audio stops; one thread, chosen sample rate and block size, so results repeat exactly):
