@@ -1,0 +1,482 @@
+#include "Measure.h"
+
+#include "Analysis.h"
+
+#include <juce_dsp/juce_dsp.h>
+
+#include <algorithm>
+#include <cmath>
+#include <complex>
+
+namespace measure
+{
+namespace
+{
+constexpr double twoPi = juce::MathConstants<double>::twoPi;
+
+struct Cancelled {};
+
+// Plays signals through the plugin block by block, and keeps the progress.
+class Player
+{
+public:
+    Player (juce::AudioProcessor& p, const Settings& s, const std::function<bool (double)>& progressToUse, double totalSeconds)
+        : plugin (p), settings (s), progress (progressToUse),
+          totalSamples (totalSeconds * s.sampleRate),
+          buffer (std::max ({ p.getTotalNumInputChannels(), p.getTotalNumOutputChannels(), 1 }), s.blockSize)
+    {
+    }
+
+    // The plugin's output (channel 1) for this input, the same length. The plugin is reset first.
+    std::vector<float> play (const std::vector<float>& x)
+    {
+        plugin.reset();
+        std::vector<float> y (x.size());
+        const auto ins = plugin.getTotalNumInputChannels();
+        const auto outs = plugin.getTotalNumOutputChannels();
+
+        for (size_t start = 0; start < x.size(); start += (size_t) settings.blockSize)
+        {
+            const auto n = (int) std::min ((size_t) settings.blockSize, x.size() - start);
+            juce::AudioBuffer<float> work (buffer.getArrayOfWritePointers(), buffer.getNumChannels(), n);
+
+            for (int ch = 0; ch < work.getNumChannels(); ++ch)
+            {
+                if (ch < ins)
+                    work.copyFrom (ch, 0, x.data() + start, n);
+                else
+                    work.clear (ch, 0, n);
+            }
+
+            midi.clear();
+            plugin.processBlock (work, midi);
+
+            if (outs > 0)
+                std::copy (work.getReadPointer (0), work.getReadPointer (0) + n, y.data() + start);
+
+            done += n;
+
+            if (progress != nullptr && ! progress (std::min (1.0, done / totalSamples)))
+                throw Cancelled();
+        }
+
+        return y;
+    }
+
+private:
+    juce::AudioProcessor& plugin;
+    Settings settings;
+    const std::function<bool (double)>& progress;
+    double totalSamples, done = 0.0;
+    juce::AudioBuffer<float> buffer;
+    juce::MidiBuffer midi;
+};
+
+// Silence before each signal, so the plugin starts from rest (some plugins ignore reset()).
+constexpr double leadSeconds = 0.05;
+constexpr double sweepSeconds = 6.0;
+
+std::vector<float> silence (double seconds, double rate)
+{
+    return std::vector<float> ((size_t) std::lround (seconds * rate), 0.0f);
+}
+
+// A sine from sample 0 (phase 0), with a 5 ms fade-in.
+std::vector<float> sine (double hz, double amplitude, double seconds, double rate, size_t lead)
+{
+    std::vector<float> x (lead + (size_t) std::lround (seconds * rate), 0.0f);
+    const auto fade = 0.005 * rate;
+
+    for (size_t i = 0; i < x.size() - lead; ++i)
+    {
+        const auto ramp = i < fade ? 0.5 - 0.5 * std::cos (juce::MathConstants<double>::pi * (double) i / fade) : 1.0;
+        x[lead + i] = (float) (amplitude * ramp * std::sin (twoPi * hz * (double) i / rate));
+    }
+
+    return x;
+}
+
+int nextPowerOfTwoOrder (size_t n)
+{
+    int order = 0;
+
+    while (((size_t) 1 << order) < n)
+        ++order;
+
+    return order;
+}
+
+// a convolved with b (full length), with FFTs. The scale does not matter here: only ratios of two results are used.
+std::vector<float> convolve (const std::vector<float>& a, const std::vector<float>& b)
+{
+    const auto length = a.size() + b.size() - 1;
+    const auto order = nextPowerOfTwoOrder (length);
+    const auto size = (size_t) 1 << order;
+    juce::dsp::FFT fft (order);
+    std::vector<float> fa (2 * size, 0.0f), fb (2 * size, 0.0f);
+    std::copy (a.begin(), a.end(), fa.begin());
+    std::copy (b.begin(), b.end(), fb.begin());
+    fft.performRealOnlyForwardTransform (fa.data(), true);
+    fft.performRealOnlyForwardTransform (fb.data(), true);
+
+    for (size_t k = 0; k <= size / 2; ++k)
+    {
+        const std::complex<float> product (std::complex<float> (fa[2 * k], fa[2 * k + 1])
+                                           * std::complex<float> (fb[2 * k], fb[2 * k + 1]));
+        fa[2 * k] = product.real();
+        fa[2 * k + 1] = product.imag();
+    }
+
+    fft.performRealOnlyInverseTransform (fa.data());
+    fa.resize (length);
+    return fa;
+}
+
+// The complex spectrum of x (zero-padded to 2^order), bins 0 to size/2.
+std::vector<std::complex<double>> complexSpectrum (const std::vector<float>& x, int order)
+{
+    const auto size = (size_t) 1 << order;
+    juce::dsp::FFT fft (order);
+    std::vector<float> data (2 * size, 0.0f);
+    std::copy (x.begin(), x.begin() + (std::ptrdiff_t) std::min (x.size(), size), data.begin());
+    fft.performRealOnlyForwardTransform (data.data(), true);
+
+    std::vector<std::complex<double>> result (size / 2 + 1);
+
+    for (size_t k = 0; k < result.size(); ++k)
+        result[k] = { data[2 * k], data[2 * k + 1] };
+
+    return result;
+}
+
+void measureLatency (Player& player, const Settings& s, int reported, Results& r)
+{
+    const auto click = (size_t) std::lround (0.1 * s.sampleRate);
+    auto x = silence (1.0 + reported / s.sampleRate, s.sampleRate);
+    x[click] = 0.1f;
+    const auto y = player.play (x);
+
+    size_t best = 0;
+
+    for (size_t i = 0; i < y.size(); ++i)
+        if (std::abs (y[i]) > std::abs (y[best]))
+            best = i;
+
+    r.reportedLatency = reported;
+    r.latencyFound = std::abs (y[best]) > 1e-5f && best >= click;
+    r.measuredLatency = r.latencyFound ? (int) (best - click) : reported;
+}
+
+// Farina's method: the sweep x, played through the plugin, convolved with the inverse filter f (x backwards, with
+// its low end turned down 6 dB per octave) gives the impulse response. The linear part comes at the latency; each
+// harmonic's part comes earlier (H2 by L ln 2 seconds, H3 by L ln 3...), so a window after the linear peak leaves
+// them out. The input x convolved with the same f is the reference: response = output part / input part.
+void measureResponse (Player& player, const Settings& s, int latency, Results& r)
+{
+    const auto rate = s.sampleRate;
+    // From 10 Hz, though the results start at 20 Hz: the pulse rings slowly at the band's low end, and a window can
+    // not hold all of it, so the low end must be well below the lowest result.
+    const auto f1 = 10.0, f2 = std::min (20000.0, 0.45 * rate), seconds = sweepSeconds, amplitude = 0.01;
+    const auto L = seconds / std::log (f2 / f1);
+    const auto n = (size_t) std::lround (seconds * rate);
+    const auto fade = (size_t) std::lround (0.01 * rate);
+
+    std::vector<float> sweep (n);
+
+    for (size_t i = 0; i < n; ++i)
+    {
+        const auto t = (double) i / rate;
+        auto ramp = 1.0;
+
+        if (i < fade)
+            ramp = 0.5 - 0.5 * std::cos (juce::MathConstants<double>::pi * (double) i / (double) fade);
+        else if (n - 1 - i < fade)
+            ramp = 0.5 - 0.5 * std::cos (juce::MathConstants<double>::pi * (double) (n - 1 - i) / (double) fade);
+
+        sweep[i] = (float) (amplitude * ramp * std::sin (twoPi * f1 * L * (std::exp (t / L) - 1.0)));
+    }
+
+    std::vector<float> inverse (n);
+
+    for (size_t i = 0; i < n; ++i)
+        inverse[i] = (float) (sweep[n - 1 - i] * std::exp (-((double) i / rate) / L));
+
+    const auto lead = silence (leadSeconds, rate).size();
+    auto x = silence (leadSeconds + seconds + 1.0, rate);
+    x.resize (x.size() + (size_t) latency, 0.0f);
+    std::copy (sweep.begin(), sweep.end(), x.begin() + (std::ptrdiff_t) lead);
+    const auto y = player.play (x);
+
+    const auto irIn = convolve (x, inverse);
+    const auto irOut = convolve (y, inverse);
+
+    // The window: about 0.68 s, starting a quarter of that before the linear peak (the pulse rings before its peak
+    // too; cutting that off would change a filter's low end), with soft ends.
+    // The 2nd harmonic's part is L ln 2 = 0.55 s before the peak, so it stays out.
+    const auto order = nextPowerOfTwoOrder ((size_t) (0.68 * rate));
+    const auto length = (size_t) 1 << order;
+    const auto pre = length / 4;
+    const auto peakIn = lead + n - 1;
+    std::vector<float> partIn (length), partOut (length);
+
+    for (size_t i = 0; i < length; ++i)
+    {
+        const auto edge = length / 8;
+        const auto fromEnd = std::min (i, length - 1 - i);
+        const auto w = fromEnd >= edge ? 1.0
+                                       : 0.5 - 0.5 * std::cos (juce::MathConstants<double>::pi * (double) fromEnd / (double) edge);
+        partIn[i] = (float) (w * irIn[peakIn - pre + i]);
+        partOut[i] = (float) (w * irOut[peakIn + (size_t) latency - pre + i]);
+    }
+
+    const auto spectrumIn = complexSpectrum (partIn, order);
+    const auto spectrumOut = complexSpectrum (partOut, order);
+    const auto binHz = rate / (double) length;
+
+    r.responseHz.clear();
+    r.responseDb.clear();
+
+    for (auto hz = 20.0; hz <= f2 * 1.0001; hz *= std::pow (2.0, 1.0 / 24.0))
+    {
+        // Between the two nearest bins, in dB.
+        const auto position = hz / binHz;
+        const auto k = (size_t) position;
+        const auto fraction = position - (double) k;
+        const auto dbAt = [&] (size_t bin)
+        { return 20.0 * std::log10 (std::abs (spectrumOut[bin]) / std::max (std::abs (spectrumIn[bin]), 1e-30) + 1e-30); };
+
+        r.responseHz.push_back (hz);
+        r.responseDb.push_back ((1.0 - fraction) * dbAt (k) + fraction * dbAt (std::min (k + 1, spectrumIn.size() - 1)));
+    }
+}
+
+// Where `values` (one per level) first crosses `limit`, as an input level between the two levels around it.
+std::optional<double> crossing (const std::vector<double>& levels, const std::vector<double>& values, double limit,
+                                bool goingDown, size_t from)
+{
+    for (size_t i = from + 1; i < levels.size(); ++i)
+    {
+        const auto crossed = goingDown ? values[i] < limit : values[i] > limit;
+
+        if (crossed)
+        {
+            const auto t = (limit - values[i - 1]) / (values[i] - values[i - 1]);
+            return levels[i - 1] + t * (levels[i] - levels[i - 1]);
+        }
+    }
+
+    return std::nullopt;
+}
+
+LevelSweep measureLevels (Player& player, const Settings& s, double hz)
+{
+    const auto rate = s.sampleRate;
+    const auto lead = silence (leadSeconds, rate).size();
+    const auto analysisOrder = nextPowerOfTwoOrder ((size_t) (0.17 * rate));
+    const auto n = (size_t) 1 << analysisOrder;
+    const auto topHz = std::min (20000.0, 0.45 * rate);
+
+    LevelSweep sweep;
+    sweep.hz = hz;
+
+    for (const auto db : levelSweepDbs())
+    {
+        const auto x = sine (hz, juce::Decibels::decibelsToGain (db), 0.4, rate, lead);
+        const auto y = player.play (x);
+
+        // The last n samples: the plugin has settled by then.
+        const auto inSpectrum = analysis::spectrum (x.data() + x.size() - n, (int) n, rate);
+        const auto outSpectrum = analysis::spectrum (y.data() + y.size() - n, (int) n, rate);
+        const auto in1 = analysis::sineAmplitude (inSpectrum, hz);
+        const auto out1 = analysis::sineAmplitude (outSpectrum, hz);
+
+        LevelPoint p;
+        p.inDb = db;
+        p.outDb = analysis::toDb (out1);
+        p.gainDb = p.outDb - analysis::toDb (in1);
+        double sum = 0.0, even = 0.0, odd = 0.0;
+
+        for (int k = 2; k <= 9 && k * hz <= topHz; ++k)
+        {
+            const auto a = analysis::sineAmplitude (outSpectrum, k * hz);
+            p.harmonicsDb.push_back (analysis::toDb (a / std::max (out1, 1e-30)));
+            sum += a * a;
+            (k % 2 == 0 ? even : odd) += a * a;
+        }
+
+        p.thdPercent = 100.0 * std::sqrt (sum) / std::max (out1, 1e-30);
+        p.evenOddDb = 10.0 * std::log10 ((even + 1e-30) / (odd + 1e-30));
+        sweep.points.push_back (p);
+    }
+
+    std::vector<double> levels, gains, thds;
+
+    for (const auto& p : sweep.points)
+    {
+        levels.push_back (p.inDb);
+        gains.push_back (p.gainDb);
+        thds.push_back (analysis::toDb (p.thdPercent / 100.0));
+    }
+
+    const auto small = (size_t) std::distance (levels.begin(), std::find (levels.begin(), levels.end(), -40.0));
+    sweep.smallSignalGainDb = gains[small];
+    sweep.compressionInDb = crossing (levels, gains, sweep.smallSignalGainDb - 1.0, true, small);
+    sweep.thdOnePercentInDb = crossing (levels, thds, -40.0, false, small);
+    return sweep;
+}
+
+void measureCurve (Player& player, const Settings& s, int latency, Results& r)
+{
+    const auto rate = s.sampleRate;
+    const auto lead = silence (leadSeconds, rate).size();
+    auto x = sine (50.0, 1.0, 0.5, rate, lead);
+    x.resize (x.size() + (size_t) latency, 0.0f);
+    const auto y = player.play (x);
+
+    // The last 2 periods of the sine, each output sample paired with the input sample that made it.
+    const auto length = (size_t) std::lround (2.0 * rate / 50.0);
+    const auto end = x.size() - (size_t) latency;
+    r.curveIn.assign (x.begin() + (std::ptrdiff_t) (end - length), x.begin() + (std::ptrdiff_t) end);
+    r.curveOut.assign (y.begin() + (std::ptrdiff_t) (end - length + (size_t) latency), y.end());
+
+    // A loop: for the same input value, the falling half of the sine gives another output than the rising half.
+    // Each falling sample is compared with the rising half, read between its two nearest samples.
+    std::vector<std::pair<float, float>> rising;
+
+    for (size_t i = 1; i < length; ++i)
+        if (r.curveIn[i] > r.curveIn[i - 1])
+            rising.emplace_back (r.curveIn[i], r.curveOut[i]);
+
+    std::sort (rising.begin(), rising.end());
+    const auto outPeak = std::max (analysis::peak (r.curveOut.data(), (int) length), 1e-30);
+    r.loopWidth = 0.0;
+
+    for (size_t i = 1; i < length && rising.size() > 1; ++i)
+    {
+        const auto in = r.curveIn[i];
+
+        if (r.curveIn[i] >= r.curveIn[i - 1] || in <= rising.front().first || in >= rising.back().first)
+            continue;
+
+        const auto above = std::lower_bound (rising.begin(), rising.end(), std::make_pair (in, -1e30f));
+        const auto below = above - 1;
+        const auto t = (in - below->first) / std::max (above->first - below->first, 1e-30f);
+        const auto risingOut = below->second + t * (above->second - below->second);
+        r.loopWidth = std::max (r.loopWidth, std::abs (r.curveOut[i] - risingOut) / outPeak);
+    }
+}
+
+juce::String dbText (double db, int decimals = 1)
+{
+    return (db > 0.0 ? "+" : "") + juce::String (db, decimals);
+}
+} // namespace
+
+std::vector<double> levelSweepDbs()
+{
+    std::vector<double> dbs;
+
+    for (int db = -60; db <= 6; db += 2)
+        dbs.push_back (db);
+
+    return dbs;
+}
+
+Results run (juce::AudioProcessor& plugin, const Settings& settings, const std::function<bool (double)>& progress)
+{
+    Results r;
+    r.pluginName = plugin.getName();
+    r.settings = settings;
+
+    const auto reported = plugin.getLatencySamples();
+
+    // Seconds of audio in all: the click, the sweep, the level sweeps, the curve.
+    const auto latencySeconds = reported / settings.sampleRate;
+    const auto total = (1.0 + latencySeconds) + (leadSeconds + sweepSeconds + 1.0 + latencySeconds)
+                     + (double) (levelSweepHz.size() * levelSweepDbs().size()) * (leadSeconds + 0.4)
+                     + (leadSeconds + 0.5 + latencySeconds);
+    Player player (plugin, settings, progress, total);
+
+    try
+    {
+        measureLatency (player, settings, reported, r);
+        measureResponse (player, settings, r.measuredLatency, r);
+
+        for (const auto hz : levelSweepHz)
+            r.levelSweeps.push_back (measureLevels (player, settings, hz));
+
+        measureCurve (player, settings, r.measuredLatency, r);
+    }
+    catch (const Cancelled&)
+    {
+        r.cancelled = true;
+    }
+
+    plugin.reset();
+    return r;
+}
+
+juce::String Results::summary() const
+{
+    if (error.isNotEmpty())
+        return error;
+
+    juce::String s;
+    s << pluginName << " at " << juce::String (settings.sampleRate, 0) << " Hz, blocks of " << settings.blockSize << "\n";
+
+    if (cancelled)
+        return s + "Cancelled.\n";
+
+    s << "\nLatency: " << measuredLatency << " samples measured (click), " << reportedLatency << " reported";
+
+    if (! latencyFound)
+        s << "  (no click came out: using the reported one)";
+    else if (measuredLatency != reportedLatency)
+        s << "  (they differ!)";
+
+    s << "\n\nSmall-signal response (-40 dBFS sweep), dB:\n";
+
+    for (const auto hz : { 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0, 15000.0 })
+    {
+        const auto it = std::min_element (responseHz.begin(), responseHz.end(),
+                                          [hz] (double a, double b) { return std::abs (a - hz) < std::abs (b - hz); });
+
+        if (it != responseHz.end())
+            s << "  " << juce::String ((int) std::round (*it)).paddedLeft (' ', 5) << " Hz  "
+              << dbText (responseDb[(size_t) std::distance (responseHz.begin(), it)], 2) << "\n";
+    }
+
+    for (const auto& sweep : levelSweeps)
+    {
+        s << "\nLevel sweep at " << juce::String (sweep.hz, 0) << " Hz: small-signal gain "
+          << dbText (sweep.smallSignalGainDb, 2) << " dB; 1 dB compression at "
+          << (sweep.compressionInDb ? dbText (*sweep.compressionInDb) + " dBFS in" : juce::String ("none"))
+          << "; THD 1% at "
+          << (sweep.thdOnePercentInDb ? dbText (*sweep.thdOnePercentInDb) + " dBFS in" : juce::String ("none")) << "\n";
+        s << "   in dBFS   gain dB   THD %    even-odd dB   H2 .. H9 dB\n";
+
+        for (const auto& p : sweep.points)
+        {
+            if ((int) p.inDb % 6 != 0)
+                continue;
+
+            s << "   " << dbText (p.inDb, 0).paddedLeft (' ', 6) << "   " << dbText (p.gainDb, 2).paddedLeft (' ', 7)
+              << "   " << juce::String (p.thdPercent, 2).paddedLeft (' ', 6)
+              << "   " << dbText (p.evenOddDb, 1).paddedLeft (' ', 7) << "     ";
+
+            for (const auto h : p.harmonicsDb)
+                s << juce::String (juce::roundToInt (std::max (h, -199.0))).paddedLeft (' ', 5);
+
+            s << "\n";
+        }
+    }
+
+    s << "\nInput-to-output curve (50 Hz, 0 dBFS): "
+      << (isLoop() ? "a LOOP, not a line (gap " + juce::String (100.0 * loopWidth, 1)
+                         + "% of the output peak): filters before or after the clipping, or a memory effect"
+                   : juce::String ("a line (gap ") + juce::String (100.0 * loopWidth, 2) + "% of the output peak)")
+      << "\n";
+
+    return s;
+}
+} // namespace measure

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "LiveView.h"
+#include "MeasurePanel.h"
 #include "PluginProcessor.h"
 
 #include <juce_gui_basics/juce_gui_basics.h>
@@ -23,21 +24,27 @@ public:
     juce::AudioProcessorEditor* getPluginEditor() const  { return pluginEditor.get(); }
 
 private:
+    using Panel = InspectorProcessor::Panel;
+
     void componentMovedOrResized (juce::Component&, bool wasMoved, bool wasResized) override;
+    void showPanel (Panel panel);
+    int panelHeight() const;
     void showLoadMenu();
     void browse();
     void load (const juce::File& file);
     void updateSize();
 
     InspectorProcessor& processor;
-    juce::TextButton loadButton { "Load plugin..." }, unloadButton { "Unload" }, liveButton { "Live" };
+    juce::TextButton loadButton { "Load plugin..." }, unloadButton { "Unload" }, liveButton { "Live" },
+        measureButton { "Measure" };
     juce::Label status;
     std::unique_ptr<juce::AudioProcessorEditor> pluginEditor;
     std::unique_ptr<juce::FileChooser> chooser;
     juce::StringArray menuFiles;
     LiveView liveView { processor };
+    MeasurePanel measurePanel { processor };
 
-    static constexpr int barHeight = 36, liveHeight = 240;
+    static constexpr int barHeight = 36, liveHeight = 240, measureHeight = 360;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (InspectorEditor)
 };

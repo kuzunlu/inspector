@@ -8,7 +8,10 @@
 #include "../plugin/Source/PluginEditor.h"
 #include "../plugin/Source/PluginProcessor.h"
 
+#include <juce_dsp/juce_dsp.h>
+
 #include <cmath>
+#include <complex>
 #include <iostream>
 
 namespace
@@ -17,7 +20,7 @@ int failures = 0;
 
 void check (bool ok, const juce::String& what)
 {
-    std::cout << (ok ? "  ok    " : "  FAIL  ") << what << "\n";
+    std::cout << (ok ? "  ok    " : "  FAIL  ") << what << std::endl;  // flushed: a crash must not hide the lines before it
 
     if (! ok)
         ++failures;
@@ -54,22 +57,24 @@ struct Played
 {
     double gainDb = 0.0;           // the output's level against the input's
     double worstDifference = 0.0;  // the biggest |output - input|
+    double lateGainDb = 0.0;       // RMS out against in over the last half: right also when the output comes late
 };
 
-// 1 s of a 1 kHz sine at -6 dBFS, block by block, in both channels.
-Played play (juce::AudioProcessor& processor)
+// 1 s of a 1 kHz sine at -6 dBFS, block by block, in both channels. Prepares the processor first; release = false
+// leaves it prepared afterwards (like a DAW that keeps playing).
+Played play (juce::AudioProcessor& processor, int blockSize = block, bool release = true)
 {
-    processor.setPlayConfigDetails (2, 2, rate, block);
-    processor.prepareToPlay (rate, block);
+    processor.setPlayConfigDetails (2, 2, rate, blockSize);
+    processor.prepareToPlay (rate, blockSize);
 
-    juce::AudioBuffer<float> buffer (2, block);
+    juce::AudioBuffer<float> buffer (2, blockSize);
     juce::MidiBuffer midi;
-    double inOut = 0.0, inIn = 0.0;
+    double inOut = 0.0, inIn = 0.0, lateIn = 0.0, lateOut = 0.0;
     Played result;
 
-    for (int start = 0; start < (int) rate; start += block)
+    for (int start = 0; start < (int) rate; start += blockSize)
     {
-        for (int i = 0; i < block; ++i)
+        for (int i = 0; i < blockSize; ++i)
         {
             const auto x = (float) (0.5 * std::sin (2.0 * juce::MathConstants<double>::pi * 1000.0 * (start + i) / rate));
             buffer.setSample (0, i, x);
@@ -78,7 +83,7 @@ Played play (juce::AudioProcessor& processor)
 
         processor.processBlock (buffer, midi);
 
-        for (int i = 0; i < block; ++i)
+        for (int i = 0; i < blockSize; ++i)
         {
             const auto x = (float) (0.5 * std::sin (2.0 * juce::MathConstants<double>::pi * 1000.0 * (start + i) / rate));
 
@@ -88,12 +93,21 @@ Played play (juce::AudioProcessor& processor)
                 inOut += (double) x * y;
                 inIn += (double) x * x;
                 result.worstDifference = std::max (result.worstDifference, (double) std::abs (y - x));
+
+                if (start >= (int) rate / 2)
+                {
+                    lateIn += (double) x * x;
+                    lateOut += (double) y * y;
+                }
             }
         }
     }
 
-    processor.releaseResources();
+    if (release)
+        processor.releaseResources();
+
     result.gainDb = 20.0 * std::log10 (inOut / inIn);
+    result.lateGainDb = 10.0 * std::log10 (lateOut / lateIn);
     return result;
 }
 
@@ -109,6 +123,133 @@ juce::AudioProcessorParameter* findParameter (juce::AudioProcessor& processor, c
 juce::String gainText (double gainDb)
 {
     return juce::String (gainDb, 3) + " dB";
+}
+
+// Sets a Test FX parameter by its value on 0 to 1. It reaches the plugin with the next processed block.
+void setParameter (juce::AudioProcessor& p, const juce::String& name, float normalised)
+{
+    if (auto* parameter = findParameter (p, name))
+        parameter->setValue (normalised);
+    else
+        check (false, "Test FX has no parameter " + name);
+}
+
+// Test FX's EQ, exactly: the same filter designs as in TestFxProcessor.cpp, their magnitude in dB.
+double testFxEqDb (double hz, double sampleRate)
+{
+    using Coefficients = juce::dsp::IIR::Coefficients<double>;
+    const auto highPass = Coefficients::makeFirstOrderHighPass (sampleRate, 200.0);
+    const auto peak = Coefficients::makePeakFilter (sampleRate, 1000.0, 1.0, juce::Decibels::decibelsToGain (6.0));
+    return 20.0 * std::log10 (highPass->getMagnitudeForFrequency (hz, sampleRate)
+                              * peak->getMagnitudeForFrequency (hz, sampleRate));
+}
+
+// Test FX's Clip on a sampled sine, exactly: the DFT of one whole period (rate / hz samples) of clip (4 x a sin), with
+// the same float steps as Measure's sine and the plugin. Aliasing included: that is what a plugin without
+// oversampling really puts out.
+struct ExactClip
+{
+    double gainDb = 0.0, thdPercent = 0.0;
+    std::vector<double> harmonicsDb;
+};
+
+ExactClip exactClip (double hz, double db, double sampleRate)
+{
+    const auto period = (int) std::lround (sampleRate / hz);
+    const auto amplitude = juce::Decibels::decibelsToGain (db);
+    std::vector<float> x ((size_t) period), y ((size_t) period);
+
+    for (int i = 0; i < period; ++i)
+    {
+        x[(size_t) i] = (float) (amplitude * std::sin (juce::MathConstants<double>::twoPi * hz * i / sampleRate));
+        y[(size_t) i] = juce::jlimit (-0.5f, 0.5f, 4.0f * x[(size_t) i]);
+    }
+
+    const auto harmonic = [period] (const std::vector<float>& s, int k)
+    {
+        std::complex<double> sum;
+
+        for (int i = 0; i < period; ++i)
+            sum += (double) s[(size_t) i] * std::polar (1.0, -juce::MathConstants<double>::twoPi * k * i / period);
+
+        return 2.0 * std::abs (sum) / period;
+    };
+
+    ExactClip e;
+    const auto out1 = harmonic (y, 1);
+    e.gainDb = 20.0 * std::log10 (out1 / harmonic (x, 1));
+    double sum = 0.0;
+
+    for (int k = 2; k <= 9 && k * hz <= 20000.0; ++k)
+    {
+        const auto a = harmonic (y, k);
+        e.harmonicsDb.push_back (20.0 * std::log10 (std::max (a / out1, 1e-30)));
+        sum += a * a;
+    }
+
+    e.thdPercent = 100.0 * std::sqrt (sum) / out1;
+    return e;
+}
+
+// The response at the 1/24-octave point nearest to hz.
+double responseAt (const measure::Results& r, double hz)
+{
+    size_t best = 0;
+
+    for (size_t i = 0; i < r.responseHz.size(); ++i)
+        if (std::abs (r.responseHz[i] - hz) < std::abs (r.responseHz[best] - hz))
+            best = i;
+
+    return r.responseDb[best];
+}
+
+// The biggest difference between the measured response and `expected`, from 20 Hz to 15 kHz, and where it is.
+struct ResponseError
+{
+    double db = 0.0, hz = 0.0;
+};
+
+ResponseError worstResponseError (const measure::Results& r, const std::function<double (double)>& expected)
+{
+    ResponseError worst;
+
+    for (size_t i = 0; i < r.responseHz.size(); ++i)
+    {
+        const auto error = std::abs (r.responseDb[i] - expected (r.responseHz[i]));
+
+        if (r.responseHz[i] >= 20.0 && r.responseHz[i] <= 15000.0 && error > worst.db)
+            worst = { error, r.responseHz[i] };
+    }
+
+    return worst;
+}
+
+bool sameResults (const measure::Results& a, const measure::Results& b)
+{
+    if (a.measuredLatency != b.measuredLatency || a.responseDb != b.responseDb || a.curveOut != b.curveOut
+        || a.levelSweeps.size() != b.levelSweeps.size())
+        return false;
+
+    for (size_t s = 0; s < a.levelSweeps.size(); ++s)
+        for (size_t i = 0; i < a.levelSweeps[s].points.size(); ++i)
+        {
+            const auto& p = a.levelSweeps[s].points[i];
+            const auto& q = b.levelSweeps[s].points[i];
+
+            if (p.gainDb != q.gainDb || p.thdPercent != q.thdPercent || p.harmonicsDb != q.harmonicsDb)
+                return false;
+        }
+
+    return true;
+}
+
+const measure::LevelSweep* findSweep (const measure::Results& r, double hz)
+{
+    for (const auto& sweep : r.levelSweeps)
+        if (sweep.hz == hz)
+            return &sweep;
+
+    return nullptr;
 }
 } // namespace
 
@@ -212,6 +353,23 @@ int main (int argc, char* argv[])
     }
 
     {
+        // Some DAWs call prepareToPlay again with a new block size without releaseResources in between.
+        std::cout << "Inspector: the DAW changes the block size while playing\n";
+        InspectorProcessor inspector;
+        inspector.loadPlugin (testFxFile);
+
+        if (auto* testFx = inspector.getPlugin())
+        {
+            setParameter (*testFx, "Gain", 0.375f);  // -6 dB
+            play (inspector, 256, false);
+            const auto bigger = play (inspector, 1024);
+            check (std::abs (bigger.gainDb + 6.0) < 0.001,
+                   "blocks of 256, then 1024 without releaseResources: gain " + gainText (bigger.gainDb)
+                       + " (expected -6.000 dB)");
+        }
+    }
+
+    {
         std::cout << "Live view: Inspector Test FX at -6 dB with 100 samples of latency\n";
         InspectorProcessor inspector;
         inspector.loadPlugin (testFxFile);
@@ -265,6 +423,186 @@ int main (int argc, char* argv[])
                        "spectrum at 1 kHz: input " + juce::String (inSineDb, 3) + " dBFS, output "
                            + juce::String (outSineDb, 3) + " dBFS (expected -6.021 and -12.021)");
             }
+        }
+    }
+
+    {
+        std::cout << "Measure: Inspector Test FX at -6 dB with 100 samples of latency\n";
+        InspectorProcessor inspector;
+        inspector.loadPlugin (testFxFile);
+        auto* testFx = inspector.getPlugin();
+        check (testFx != nullptr, "loads Inspector Test FX");
+
+        if (testFx != nullptr)
+        {
+            setParameter (*testFx, "Gain", 0.375f);              // -6 dB
+            setParameter (*testFx, "Latency", 100.0f / 4800.0f);  // 100 samples
+            play (inspector);                                     // delivers them (Measure prepares the plugin again)
+
+            // Like a DAW that is playing: Inspector is prepared, and its audio thread keeps calling processBlock.
+            inspector.setPlayConfigDetails (2, 2, rate, block);
+            inspector.prepareToPlay (rate, block);
+            double liveWhileMeasuring = -1.0;
+
+            const auto r = inspector.measureNow ({}, [&] (double)
+            {
+                if (liveWhileMeasuring < 0.0)
+                {
+                    juce::AudioBuffer<float> buffer (2, block);
+                    juce::MidiBuffer midi;
+
+                    for (int i = 0; i < block; ++i)
+                    {
+                        const auto x = 0.5f * std::sin (0.1f * (float) i);
+                        buffer.setSample (0, i, x);
+                        buffer.setSample (1, i, x);
+                    }
+
+                    inspector.processBlock (buffer, midi);
+                    liveWhileMeasuring = buffer.getMagnitude (0, block);
+                }
+
+                return true;
+            });
+
+            check (liveWhileMeasuring == 0.0, "live audio is silent while it measures: output peak "
+                                                  + dB (liveWhileMeasuring) + " (expected -inf dB)");
+            check (r.measuredLatency == 100 && r.reportedLatency == 100,
+                   "latency: measured " + juce::String (r.measuredLatency) + ", reported "
+                       + juce::String (r.reportedLatency) + " samples (expected 100 and 100)");
+
+            const auto flat = worstResponseError (r, [] (double) { return -6.0; });
+            check (flat.db < 0.01, "small-signal response is flat at -6 dB: off by at most " + juce::String (flat.db, 4)
+                                       + " dB from 20 Hz to 15 kHz (expected below 0.01)");
+
+            if (const auto* sweep = findSweep (r, 1000.0))
+            {
+                double worstGain = 0.0, worstThd = 0.0;
+
+                for (const auto& p : sweep->points)
+                {
+                    worstGain = std::max (worstGain, std::abs (p.gainDb + 6.0));
+                    worstThd = std::max (worstThd, p.thdPercent);
+                }
+
+                check (worstGain < 0.01 && worstThd < 0.001 && ! sweep->compressionInDb,
+                       "level sweep at 1 kHz: gain off by at most " + juce::String (worstGain, 4) + " dB, THD at most "
+                           + juce::String (worstThd, 5) + "%, compression "
+                           + (sweep->compressionInDb ? "found" : "none") + " (expected below 0.01, below 0.001, none)");
+            }
+
+            check (! r.isLoop(), "input-to-output curve is a line: gap " + juce::String (100.0 * r.loopWidth, 3) + "%");
+
+            // Afterwards the live audio goes through the plugin again (RMS: the output is 100 samples late here).
+            inspector.releaseResources();
+            const auto after = play (inspector);
+            check (std::abs (after.lateGainDb + 6.0) < 0.001 && ! inspector.isMeasuring(),
+                   "afterwards the live audio goes through it again: gain (RMS) " + gainText (after.lateGainDb)
+                       + " (expected -6.000 dB)");
+
+            std::cout << "Measure: the plugin hides its latency\n";
+            setParameter (*testFx, "Report latency", 0.0f);
+            play (inspector);
+            const auto hidden = inspector.measureNow ({}, nullptr);
+            check (hidden.measuredLatency == 100 && hidden.reportedLatency == 0,
+                   "latency: measured " + juce::String (hidden.measuredLatency) + ", reported "
+                       + juce::String (hidden.reportedLatency) + " samples (expected 100 and 0)");
+
+            std::cout << "Measure: EQ (high-pass 200 Hz, +6 dB peak at 1 kHz)\n";
+            setParameter (*testFx, "Gain", 0.5f);  // 0 dB
+            setParameter (*testFx, "Latency", 0.0f);
+            setParameter (*testFx, "Report latency", 1.0f);
+            setParameter (*testFx, "Mode", 0.5f);  // EQ
+            play (inspector);
+
+            for (const auto settings : { measure::Settings { 48000.0, 512 }, measure::Settings { 96000.0, 64 } })
+            {
+                const auto eq = inspector.measureNow (settings, nullptr);
+                const auto eqRate = settings.sampleRate;
+                const auto error = worstResponseError (eq, [eqRate] (double hz) { return testFxEqDb (hz, eqRate); });
+                check (error.db < 0.05,
+                       "at " + juce::String (eqRate, 0) + " Hz, blocks of " + juce::String (settings.blockSize)
+                           + ": response off by at most " + juce::String (error.db, 4) + " dB (at "
+                           + juce::String (error.hz, 0) + " Hz) from the exact filter, 20 Hz to 15 kHz (expected below 0.05); at 100 Hz "
+                           + juce::String (responseAt (eq, 100.0), 2) + " dB, at 1 kHz "
+                           + juce::String (responseAt (eq, 1000.0), 2) + " dB");
+
+                if (settings.sampleRate == 48000.0)
+                    check (eq.isLoop(), "input-to-output curve is a loop (the high-pass turns the phase at 50 Hz): gap "
+                                            + juce::String (100.0 * eq.loopWidth, 1) + "% (expected above 1%)");
+            }
+
+            std::cout << "Measure: Clip (clip (4 x input) at +-0.5)\n";
+            setParameter (*testFx, "Mode", 1.0f);  // Clip
+            play (inspector);
+            const auto clip = inspector.measureNow ({}, nullptr);
+
+            for (const auto hz : measure::levelSweepHz)
+            {
+                const auto* sweep = findSweep (clip, hz);
+
+                if (sweep == nullptr)
+                    continue;
+
+                double worstGain = 0.0, worstThd = 0.0, worstHarmonic = 0.0;
+
+                for (const auto& p : sweep->points)
+                {
+                    const auto e = exactClip (hz, p.inDb, rate);
+                    worstGain = std::max (worstGain, std::abs (p.gainDb - e.gainDb));
+                    worstThd = std::max (worstThd, std::abs (p.thdPercent - e.thdPercent) / std::max (e.thdPercent, 1.0));
+
+                    for (size_t k = 0; k < p.harmonicsDb.size() && k < e.harmonicsDb.size(); ++k)
+                        if (e.harmonicsDb[k] > -60.0)  // the harmonics that are there
+                            worstHarmonic = std::max (worstHarmonic, std::abs (p.harmonicsDb[k] - e.harmonicsDb[k]));
+                }
+
+                check (worstGain < 0.01 && worstThd < 0.01 && worstHarmonic < 0.05,
+                       "level sweep at " + juce::String (hz, 0) + " Hz against the exact DFT, -60 to +6 dBFS: gain off by "
+                           + juce::String (worstGain, 4) + " dB, THD by " + juce::String (100.0 * worstThd, 3)
+                           + "%, harmonics above -60 dB by " + juce::String (worstHarmonic, 3)
+                           + " dB (expected below 0.01 dB, 1%, 0.05 dB)");
+            }
+
+            if (const auto* sweep = findSweep (clip, 1000.0))
+            {
+                // The exact input level of the 1 dB compression, by bisection on the exact gain.
+                const auto smallExact = exactClip (1000.0, -40.0, rate).gainDb;
+                double low = -18.0, high = 0.0;
+
+                for (int i = 0; i < 40; ++i)
+                {
+                    const auto mid = 0.5 * (low + high);
+                    (exactClip (1000.0, mid, rate).gainDb > smallExact - 1.0 ? low : high) = mid;
+                }
+
+                check (std::abs (sweep->smallSignalGainDb - 12.0412) < 0.001,
+                       "small-signal gain " + gainText (sweep->smallSignalGainDb) + " (expected +12.041 dB = 4x)");
+                check (sweep->compressionInDb && std::abs (*sweep->compressionInDb - low) < 0.3,
+                       "1 dB compression at " + (sweep->compressionInDb ? juce::String (*sweep->compressionInDb, 2) : juce::String ("none"))
+                           + " dBFS in (exact " + juce::String (low, 2) + "; the sweep has 2 dB steps)");
+
+                const auto dbs = measure::levelSweepDbs();
+                const auto& top = sweep->points[(size_t) std::distance (dbs.begin(), std::find (dbs.begin(), dbs.end(), 0.0))];
+                check (top.evenOddDb < -60.0, "at 0 dBFS the even harmonics are missing (symmetric clipping): even-odd "
+                                                  + juce::String (top.evenOddDb, 1) + " dB (expected below -60)");
+            }
+
+            float worstCurve = 0.0f;
+
+            for (size_t i = 0; i < clip.curveIn.size(); ++i)
+                worstCurve = std::max (worstCurve, std::abs (clip.curveOut[i] - juce::jlimit (-0.5f, 0.5f, 4.0f * clip.curveIn[i])));
+
+            check (! clip.curveIn.empty() && worstCurve == 0.0f && ! clip.isLoop(),
+                   "input-to-output curve is exactly clip (4 x in): biggest difference " + dB (worstCurve)
+                       + ", a line (gap " + juce::String (100.0 * clip.loopWidth, 3) + "%)");
+
+            const auto again = inspector.measureNow ({}, nullptr);
+            check (sameResults (clip, again), "measuring again gives exactly the same numbers");
+
+            std::cout << "Measure: Cancel\n";
+            const auto cancelled = inspector.measureNow ({}, [] (double p) { return p < 0.1; });
+            check (cancelled.cancelled && ! inspector.isMeasuring(), "stops when asked, and live audio comes back");
         }
     }
 

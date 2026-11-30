@@ -5,23 +5,41 @@ InspectorEditor::InspectorEditor (InspectorProcessor& p)
 {
     loadButton.onClick = [this] { showLoadMenu(); };
     unloadButton.onClick = [this] { processor.unloadPlugin(); };
-    liveButton.setClickingTogglesState (true);
-    liveButton.setToggleState (processor.showLive, juce::dontSendNotification);
-    liveButton.onClick = [this]
-    {
-        processor.showLive = liveButton.getToggleState();
-        liveView.setVisible (processor.showLive);
-        updateSize();
-    };
+    liveButton.onClick = [this] { showPanel (processor.panel == Panel::live ? Panel::none : Panel::live); };
+    measureButton.onClick = [this] { showPanel (processor.panel == Panel::measure ? Panel::none : Panel::measure); };
 
     addAndMakeVisible (loadButton);
     addAndMakeVisible (unloadButton);
     addAndMakeVisible (liveButton);
+    addAndMakeVisible (measureButton);
     addAndMakeVisible (status);
     addChildComponent (liveView);
-    liveView.setVisible (processor.showLive);
+    addChildComponent (measurePanel);
 
     pluginChanged();
+    showPanel (processor.panel);
+}
+
+void InspectorEditor::showPanel (Panel panel)
+{
+    processor.panel = panel;
+    liveButton.setToggleState (panel == Panel::live, juce::dontSendNotification);
+    measureButton.setToggleState (panel == Panel::measure, juce::dontSendNotification);
+    liveView.setVisible (panel == Panel::live);
+    measurePanel.setVisible (panel == Panel::measure);
+    updateSize();
+}
+
+int InspectorEditor::panelHeight() const
+{
+    switch (processor.panel)
+    {
+        case Panel::live:    return liveHeight;
+        case Panel::measure: return measureHeight;
+        case Panel::none:    break;
+    }
+
+    return 0;
 }
 
 InspectorEditor::~InspectorEditor()
@@ -38,9 +56,7 @@ void InspectorEditor::paint (juce::Graphics& g)
     if (pluginEditor == nullptr)
     {
         auto area = getLocalBounds().withTrimmedTop (barHeight);
-
-        if (processor.showLive)
-            area.removeFromBottom (liveHeight);
+        area.removeFromBottom (panelHeight());
 
         g.setColour (juce::Colours::white);
         g.setFont (20.0f);
@@ -56,9 +72,12 @@ void InspectorEditor::resized()
     unloadButton.setBounds (bar.removeFromLeft (70));
     bar.removeFromLeft (4);
     liveButton.setBounds (bar.removeFromLeft (60));
+    bar.removeFromLeft (4);
+    measureButton.setBounds (bar.removeFromLeft (80));
     bar.removeFromLeft (8);
     status.setBounds (bar);
     liveView.setBounds (getLocalBounds().removeFromBottom (liveHeight));
+    measurePanel.setBounds (getLocalBounds().removeFromBottom (measureHeight));
 
     if (pluginEditor != nullptr)
         pluginEditor->setTopLeftPosition (0, barHeight);
@@ -165,12 +184,10 @@ void InspectorEditor::load (const juce::File& file)
 
 void InspectorEditor::updateSize()
 {
-    const auto live = processor.showLive ? liveHeight : 0;
-
     if (pluginEditor != nullptr)
-        setSize (std::max (700, pluginEditor->getWidth()), barHeight + pluginEditor->getHeight() + live);
+        setSize (std::max (800, pluginEditor->getWidth()), barHeight + pluginEditor->getHeight() + panelHeight());
     else
-        setSize (700, barHeight + 200 + live);
+        setSize (800, barHeight + 200 + panelHeight());
 
     resized();
 }

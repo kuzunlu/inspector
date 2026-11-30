@@ -12,6 +12,16 @@ juce::AudioBuffer<float> makePluginBuffer (const juce::AudioPluginInstance* p, i
     return juce::AudioBuffer<float> (std::max ({ p->getTotalNumInputChannels(), p->getTotalNumOutputChannels(), 1 }),
                                      block);
 }
+
+class LambdaThread final : public juce::Thread
+{
+public:
+    explicit LambdaThread (std::function<void()> f) : Thread ("Inspector measuring"), function (std::move (f)) {}
+    void run() override  { function(); }
+
+private:
+    std::function<void()> function;
+};
 } // namespace
 
 InspectorProcessor::InspectorProcessor()
@@ -22,7 +32,14 @@ InspectorProcessor::InspectorProcessor()
     formats.addFormat (std::make_unique<juce::VST3PluginFormat>());
 }
 
-InspectorProcessor::~InspectorProcessor() = default;
+InspectorProcessor::~InspectorProcessor()
+{
+    stopTimer();
+    cancelRequested = true;
+
+    if (measureThread != nullptr)
+        measureThread->stopThread (-1);
+}
 
 void InspectorProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
 {
@@ -30,9 +47,11 @@ void InspectorProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     currentRate = sampleRate;
     currentBlock = samplesPerBlock;
 
-    if (plugin != nullptr)
+    // While measuring, the measuring has the plugin: it is prepared for these settings when the measuring ends.
+    // (No setRateAndBufferSizeDetails first: a JUCE-hosted VST3 that is already active would then see "nothing
+    // changed" and keep its old buffers, too small for bigger blocks. Its prepareToPlay sets them itself.)
+    if (plugin != nullptr && ! measuring)
     {
-        plugin->setRateAndBufferSizeDetails (sampleRate, samplesPerBlock);
         plugin->prepareToPlay (sampleRate, samplesPerBlock);
         setLatencySamples (plugin->getLatencySamples());
         liveTap.setLatency (plugin->getLatencySamples());
@@ -47,7 +66,7 @@ void InspectorProcessor::releaseResources()
     const juce::ScopedLock lock (pluginLock);
     prepared = false;
 
-    if (plugin != nullptr)
+    if (plugin != nullptr && ! measuring)
         plugin->releaseResources();
 }
 
@@ -87,6 +106,13 @@ void InspectorProcessor::runPlugin (juce::AudioBuffer<float>& buffer, juce::Midi
         buffer.clear (ch, 0, n);
 
     const juce::ScopedLock lock (pluginLock);
+
+    // While measuring, the plugin is busy: silence.
+    if (measuring)
+    {
+        buffer.clear();
+        return;
+    }
 
     // No plugin: the input is already in the buffer, so passing it through means leaving it there.
     if (plugin == nullptr || ! prepared || n > pluginBuffer.getNumSamples() || numIn == 0)
@@ -189,6 +215,9 @@ juce::String InspectorProcessor::loadPlugin (const juce::File& file)
 
 juce::String InspectorProcessor::loadPlugin (const juce::PluginDescription& description, const juce::MemoryBlock* state)
 {
+    if (measuring)
+        return "Wait until the measuring is done (or cancel it)";
+
     double rate;
     int block;
     bool isPrepared;
@@ -229,6 +258,9 @@ juce::String InspectorProcessor::loadPlugin (const juce::PluginDescription& desc
 
 void InspectorProcessor::unloadPlugin()
 {
+    if (measuring)
+        return;
+
     pluginDescription = {};
     swapPlugin (nullptr, {});
 }
@@ -256,6 +288,115 @@ void InspectorProcessor::swapPlugin (std::unique_ptr<juce::AudioPluginInstance> 
 
     if (editor != nullptr)
         editor->pluginChanged();
+}
+
+juce::String InspectorProcessor::startMeasuring (const measure::Settings& settings)
+{
+    if (plugin == nullptr)
+        return "Load a plugin first";
+
+    if (measuring)
+        return "Already measuring";
+
+    if (measureThread != nullptr)
+        measureThread->stopThread (-1);  // the last one, already finished
+
+    cancelRequested = false;
+    measureProgress = 0.0;
+    beginMeasuring (settings);
+
+    // The thread only plays the signals; timerCallback gives the plugin back on the message thread.
+    measureThread = std::make_unique<LambdaThread> ([this, settings]
+    {
+        auto r = measure::run (*plugin, settings, [this] (double p)
+        {
+            measureProgress = p;
+            return ! cancelRequested.load();
+        });
+
+        const juce::ScopedLock lock (resultsLock);
+        finishedResults = std::make_shared<const measure::Results> (std::move (r));
+    });
+
+    measureThread->startThread();
+    startTimerHz (20);
+    return {};
+}
+
+void InspectorProcessor::timerCallback()
+{
+    std::shared_ptr<const measure::Results> finished;
+
+    {
+        const juce::ScopedLock lock (resultsLock);
+        std::swap (finished, finishedResults);
+    }
+
+    if (finished != nullptr)
+    {
+        stopTimer();
+        endMeasuring (std::move (finished));
+    }
+}
+
+std::shared_ptr<const measure::Results> InspectorProcessor::getResults() const
+{
+    const juce::ScopedLock lock (resultsLock);
+    return results;
+}
+
+measure::Results InspectorProcessor::measureNow (const measure::Settings& settings,
+                                                 const std::function<bool (double)>& progress)
+{
+    if (plugin == nullptr)
+    {
+        measure::Results r;
+        r.error = "No plugin loaded";
+        return r;
+    }
+
+    beginMeasuring (settings);
+    auto r = measure::run (*plugin, settings, progress);
+    endMeasuring (std::make_shared<const measure::Results> (r));
+    return r;
+}
+
+void InspectorProcessor::beginMeasuring (const measure::Settings& settings)
+{
+    measuring = true;
+
+    // From now on the audio thread leaves the plugin alone. Taking the lock once waits for a block still running.
+    {
+        const juce::ScopedLock lock (pluginLock);
+    }
+
+    // Prepared from fresh, in offline mode (like a DAW's offline render), at the measuring's rate and block size.
+    plugin->releaseResources();
+    plugin->setNonRealtime (true);
+    plugin->prepareToPlay (settings.sampleRate, settings.blockSize);
+}
+
+void InspectorProcessor::endMeasuring (std::shared_ptr<const measure::Results> finished)
+{
+    plugin->releaseResources();
+    plugin->setNonRealtime (false);
+
+    {
+        const juce::ScopedLock lock (pluginLock);
+
+        if (prepared)
+            plugin->prepareToPlay (currentRate, currentBlock);
+
+        setLatencySamples (plugin->getLatencySamples());
+        liveTap.setLatency (plugin->getLatencySamples());
+    }
+
+    {
+        const juce::ScopedLock lock (resultsLock);
+        results = std::move (finished);
+    }
+
+    measuring = false;
 }
 
 juce::StringArray InspectorProcessor::findInstalledPlugins()

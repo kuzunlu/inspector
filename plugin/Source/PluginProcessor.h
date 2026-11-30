@@ -3,10 +3,15 @@
 #include <juce_audio_processors/juce_audio_processors.h>
 
 #include "LiveTap.h"
+#include "Measure.h"
+
+#include <atomic>
+#include <memory>
 
 // Inspector: loads another plugin (VST3) and measures it from the outside.
 // Live audio goes through the loaded plugin; with none loaded it passes through unchanged.
-class InspectorProcessor final : public juce::AudioProcessor
+class InspectorProcessor final : public juce::AudioProcessor,
+                                 private juce::Timer
 {
 public:
     InspectorProcessor();
@@ -49,10 +54,32 @@ public:
 
     // The newest input and output, for the live view (the audio thread writes it, the message thread reads it).
     LiveTap liveTap;
-    bool showLive = true;  // what the window shows (kept while the window is closed)
+
+    // What the window shows under the plugin (kept while the window is closed).
+    enum class Panel { none, live, measure };
+    Panel panel = Panel::live;
+
+    // Measuring. ---------------------------------------------------------------
+    // Message thread: measures the loaded plugin on a background thread. Live audio is silent until it is done.
+    // Returns why it can not start, or "".
+    juce::String startMeasuring (const measure::Settings& settings);
+    void cancelMeasuring()                                     { cancelRequested = true; }
+    bool isMeasuring() const                                   { return measuring.load(); }
+    double getMeasureProgress() const                          { return measureProgress.load(); }
+    std::shared_ptr<const measure::Results> getResults() const;
+    measure::Settings measureSettings;                         // what the window last chose
+
+    // Message thread: measures now, on this thread, and keeps the results (the checks use it). Live audio is silent
+    // meanwhile; afterwards the plugin is prepared for it again.
+    measure::Results measureNow (const measure::Settings& settings, const std::function<bool (double)>& progress);
 
 private:
     void runPlugin (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi);
+
+    // Message thread (a VST3 plugin must be prepared there): hand the plugin to the measuring and back.
+    void beginMeasuring (const measure::Settings& settings);
+    void endMeasuring (std::shared_ptr<const measure::Results> finished);
+    void timerCallback() override;  // gives the plugin back when the background measuring is done
 
     juce::String loadPlugin (const juce::PluginDescription& description, const juce::MemoryBlock* state);
     void swapPlugin (std::unique_ptr<juce::AudioPluginInstance> newPlugin, juce::AudioBuffer<float> newBuffer);
@@ -68,6 +95,13 @@ private:
     bool prepared = false;
     double currentRate = 48000.0;
     int currentBlock = 512;
+
+    // While true, the audio thread leaves the plugin alone (it checks under pluginLock) and outputs silence.
+    std::atomic<bool> measuring { false }, cancelRequested { false };
+    std::atomic<double> measureProgress { 0.0 };
+    std::unique_ptr<juce::Thread> measureThread;
+    mutable juce::CriticalSection resultsLock;
+    std::shared_ptr<const measure::Results> results, finishedResults;  // finished = from the thread, not handed back yet
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (InspectorProcessor)
 };

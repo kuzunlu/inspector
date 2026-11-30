@@ -50,6 +50,8 @@ target_sources(Inspector
     PRIVATE
         plugin/Source/Analysis.cpp
         plugin/Source/LiveView.cpp
+        plugin/Source/Measure.cpp
+        plugin/Source/MeasurePanel.cpp
         plugin/Source/PluginEditor.cpp
         plugin/Source/PluginProcessor.cpp)
 
@@ -99,6 +101,7 @@ target_compile_definitions(InspectorTestFx
 target_link_libraries(InspectorTestFx
     PRIVATE
         juce::juce_audio_processors
+        juce::juce_dsp
     PUBLIC
         juce::juce_recommended_config_flags
         juce::juce_recommended_warning_flags)
@@ -112,6 +115,8 @@ target_sources(AnalyzerTest
     PRIVATE
         plugin/Source/Analysis.cpp
         plugin/Source/LiveView.cpp
+        plugin/Source/Measure.cpp
+        plugin/Source/MeasurePanel.cpp
         plugin/Source/PluginEditor.cpp
         plugin/Source/PluginProcessor.cpp
         tests/AnalyzerTest.cpp)
