@@ -32,7 +32,9 @@ the project.
   plugin code "Insp" (never change it). `PluginProcessor` (hosting, state), `PluginEditor` (window), `LiveTap`
   (ring buffer: audio thread writes input before and output after the plugin, channel 1 only, lined up by the
   plugin's latency), `LiveView` (curve, spectra, levels), `Analysis` (spectrum, sine level, peak, RMS; no GUI),
-  `Measure` (the offline measurements; no GUI), `MeasurePanel` (Measure's settings, progress and results text),
+  `Measure` (the offline measurements; no GUI), `MeasurePanel` (Measure's settings, progress, results, Save report),
+  `ResultsView` (tabs: Response, Gain, THD, Harmonics, Curve, Numbers; `plots::` fills a graph from results),
+  `Plot` (a simple graph: grid, labels, lines or bars), `Report` (saves report.txt, CSVs and PNGs),
   `SignalGenerator` (live mode's test signals: on the audio thread, before the tap and the plugin, it replaces
   the input in every input channel; a DI file is swapped in under a SpinLock the audio thread only tries).
 - `testfx/Source/`: Inspector Test FX, a VST3 only for the checks (plugin code "Itfx"). Its modes are simple and
@@ -81,8 +83,12 @@ projects. It may be used as a manual "real world" test, never in check.bat (the 
    where it makes sense. (done: ramp -60 dBFS to the level in 3 s and back; bursts 0.2 s loud then 30 dB softer
    every 1 s; two tones each at half the level; the file's first channel, read between samples at its own rate.
    Measure keeps its own signals: they must start at sample 0 with phase 0 for the exact checks.)
-6. Results view and "Save report" (outside the repo).
-7. AnalyzerTest + check.bat against Inspector Test FX's modes, including the live curve.
+6. Results view and "Save report" (outside the repo). (done: Documents\Inspector reports\<plugin> <date time>\
+   with report.txt, response.csv, levels.csv, curve.csv and a PNG of each graph; Show report opens the folder.
+   The checks save into the Temp folder and delete it; set INSPECTOR_KEEP_REPORT to keep it and look at the PNGs.)
+7. AnalyzerTest + check.bat against Inspector Test FX's modes, including the live curve. (done along the way, step
+   by step. The modes still planned, eq -> clip -> eq, bias shift, compressor/sag and gate, come with step 8's
+   memory tests and the fit, which need them.)
 8. Later: sweeps at several levels (EQ before against after the clipper), memory tests (steps, bursts,
    loud-then-soft, gate), intermod, aliasing, noise floor, the Wiener-Hammerstein fit with its error in dB,
    export the fit as a custom-amp preset (to A/B it), release.ps1.
@@ -108,3 +114,13 @@ projects. It may be used as a manual "real world" test, never in check.bat (the 
 - **Loop or line:** each falling sample against the rising half read between its two nearest samples. A sharp
   clip corner alone gives up to one sample step (1.3% at 4x, 50 Hz, 48 kHz), so a loop starts at 5%. (Averaging per
   input bin gave 1.5% for a pure clip: the steep slope inside a bin.)
+
+## Drawing: what was learned
+
+- **juce::Path::isEmpty() is true for a path that only has its start point.** "if (path.isEmpty()) start else
+  lineTo" starts a new path at every point and draws nothing. Use a `started` flag. (This hid the live spectrum
+  from step 4 until step 6's picture checks.)
+- Pictures are checked: a Plot or the LiveView is drawn into an image (createComponentSnapshot) and the checks look
+  for the line's colour where the axes put the measured values. The axes are also checked on their own (top of the
+  range at the top edge, 1 kHz at its log position): checking the line only against the plot's own xFor/yFor can
+  not see a wrong axis.

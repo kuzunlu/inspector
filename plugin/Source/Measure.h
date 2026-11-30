@@ -41,6 +41,7 @@ struct Results
 {
     juce::String pluginName, error;
     Settings settings;
+    juce::Time when;
     bool cancelled = false;
 
     // Latency: a click at -20 dBFS; the output's biggest sample. Everything after this is lined up with it.

@@ -31,6 +31,9 @@ public:
 
     static LiveFrame analyse (std::vector<float> in, std::vector<float> out, double sampleRate);
 
+    // Reads the newest input and output and repaints (the timer calls it; so do the checks).
+    void update();
+
 private:
     using Kind = SignalGenerator::Kind;
 

@@ -387,6 +387,7 @@ Results run (juce::AudioProcessor& plugin, const Settings& settings, const std::
     Results r;
     r.pluginName = plugin.getName();
     r.settings = settings;
+    r.when = juce::Time::getCurrentTime();
 
     const auto reported = plugin.getLatencySamples();
 

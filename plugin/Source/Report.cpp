@@ -1,0 +1,96 @@
+#include "Report.h"
+
+#include "ResultsView.h"
+
+#include <juce_graphics/juce_graphics.h>
+
+namespace report
+{
+namespace
+{
+juce::String number (double value)
+{
+    return juce::String (value, 6);
+}
+
+// Draws one graph at 900 x 450 and saves it as a PNG.
+bool savePicture (const juce::File& file, const std::function<void (Plot&)>& fill)
+{
+    Plot plot;
+    plot.setSize (900, 450);
+    fill (plot);
+    const auto image = plot.createComponentSnapshot (plot.getLocalBounds(), false, 1.0f);
+
+    file.deleteFile();
+    juce::FileOutputStream stream (file);
+    return stream.openedOk() && juce::PNGImageFormat().writeImageToStream (image, stream);
+}
+} // namespace
+
+juce::File defaultParent()
+{
+    return juce::File::getSpecialLocation (juce::File::userDocumentsDirectory).getChildFile ("Inspector reports");
+}
+
+juce::File newFolder (const measure::Results& results)
+{
+    const auto name = juce::File::createLegalFileName (results.pluginName + " " + results.when.formatted ("%Y-%m-%d %H-%M-%S"));
+    return defaultParent().getNonexistentChildFile (name, {}, false);
+}
+
+juce::String save (const measure::Results& r, const juce::File& folder)
+{
+    if (r.error.isNotEmpty() || r.cancelled)
+        return "Nothing to save: the last measuring did not finish";
+
+    if (! folder.createDirectory())
+        return "Can not make the folder " + folder.getFullPathName();
+
+    juce::String text;
+    text << "Inspector " << INSPECTOR_VERSION << " report, " << r.when.toString (true, true) << "\n"
+         << "For your own learning only: do not publish measured models of paid plugins.\n\n"
+         << r.summary();
+
+    juce::String response ("hz,db\n");
+
+    for (size_t i = 0; i < r.responseHz.size(); ++i)
+        response << number (r.responseHz[i]) << "," << number (r.responseDb[i]) << "\n";
+
+    juce::String levels ("hz,in_dbfs,out_dbfs,gain_db,thd_percent,even_odd_db,h2_db,h3_db,h4_db,h5_db,h6_db,h7_db,h8_db,h9_db\n");
+
+    for (const auto& sweep : r.levelSweeps)
+    {
+        for (const auto& p : sweep.points)
+        {
+            levels << number (sweep.hz) << "," << number (p.inDb) << "," << number (p.outDb) << "," << number (p.gainDb) << ","
+                   << number (p.thdPercent) << "," << number (p.evenOddDb);
+
+            for (size_t k = 0; k < 8; ++k)
+                levels << "," << (k < p.harmonicsDb.size() ? number (p.harmonicsDb[k]) : juce::String());  // empty: above 20 kHz
+
+            levels << "\n";
+        }
+    }
+
+    juce::String curve ("in,out\n");
+
+    for (size_t i = 0; i < r.curveIn.size(); ++i)
+        curve << number (r.curveIn[i]) << "," << number (r.curveOut[i]) << "\n";
+
+    auto ok = folder.getChildFile ("report.txt").replaceWithText (text)
+           && folder.getChildFile ("response.csv").replaceWithText (response)
+           && folder.getChildFile ("levels.csv").replaceWithText (levels)
+           && folder.getChildFile ("curve.csv").replaceWithText (curve);
+
+    ok = ok && savePicture (folder.getChildFile ("response.png"), [&r] (Plot& p) { plots::response (p, r); })
+            && savePicture (folder.getChildFile ("gain.png"), [&r] (Plot& p) { plots::gain (p, r); })
+            && savePicture (folder.getChildFile ("thd.png"), [&r] (Plot& p) { plots::thd (p, r); })
+            && savePicture (folder.getChildFile ("curve.png"), [&r] (Plot& p) { plots::curve (p, r); });
+
+    for (const auto& sweep : r.levelSweeps)
+        ok = ok && savePicture (folder.getChildFile ("harmonics " + juce::String (juce::roundToInt (sweep.hz)) + " Hz 0 dBFS.png"),
+                                [&r, &sweep] (Plot& p) { plots::harmonics (p, r, sweep.hz, 0.0); });
+
+    return ok ? juce::String() : "Could not write every file in " + folder.getFullPathName();
+}
+} // namespace report

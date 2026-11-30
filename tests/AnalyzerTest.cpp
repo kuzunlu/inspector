@@ -7,6 +7,8 @@
 #include "../plugin/Source/LiveView.h"
 #include "../plugin/Source/PluginEditor.h"
 #include "../plugin/Source/PluginProcessor.h"
+#include "../plugin/Source/Report.h"
+#include "../plugin/Source/ResultsView.h"
 
 #include <juce_dsp/juce_dsp.h>
 
@@ -547,6 +549,29 @@ int main (int argc, char* argv[])
                        + " dBFS, the input's own 1 kHz " + juce::String (in1k, 1)
                        + " dBFS (expected -20, -26, below -100)");
 
+            // The live view draws it: orange (the output) in the curve's box and in the spectrum's box.
+            {
+                LiveView view (inspector);
+                view.setSize (900, 276);
+                view.update();
+                const auto image = view.createComponentSnapshot (view.getLocalBounds(), false, 1.0f);
+                const auto boxTop = LiveView::controlsHeight, boxBottom = 276 - 6, curveRight = 6 + (boxBottom - boxTop);
+                int curvePixels = 0, spectrumPixels = 0;
+
+                for (int y = boxTop; y < boxBottom; ++y)
+                    for (int x = 6; x < 900 - 176; ++x)
+                    {
+                        const auto c = image.getPixelAt (x, y);
+
+                        if (c.getRed() > 200 && c.getGreen() > 100 && c.getGreen() < 190 && c.getBlue() < 110)
+                            ++(x < curveRight ? curvePixels : spectrumPixels);
+                    }
+
+                check (curvePixels > 100 && spectrumPixels > 100,
+                       "the live view draws the output: " + juce::String (curvePixels) + " orange pixels in the curve, "
+                           + juce::String (spectrumPixels) + " in the spectrum (expected over 100 each)");
+            }
+
             inspector.generator.kind = SignalGenerator::Kind::input;
             const auto back = play (inspector);
             check (std::abs (back.gainDb + 6.0) < 0.001,
@@ -643,9 +668,14 @@ int main (int argc, char* argv[])
             setParameter (*testFx, "Mode", 0.5f);  // EQ
             play (inspector);
 
+            measure::Results eq48;
+
             for (const auto settings : { measure::Settings { 48000.0, 512 }, measure::Settings { 96000.0, 64 } })
             {
                 const auto eq = inspector.measureNow (settings, nullptr);
+
+                if (settings.sampleRate == 48000.0)
+                    eq48 = eq;
                 const auto eqRate = settings.sampleRate;
                 const auto error = worstResponseError (eq, [eqRate] (double hz) { return testFxEqDb (hz, eqRate); });
                 check (error.db < 0.05,
@@ -658,6 +688,66 @@ int main (int argc, char* argv[])
                 if (settings.sampleRate == 48000.0)
                     check (eq.isLoop(), "input-to-output curve is a loop (the high-pass turns the phase at 50 Hz): gap "
                                             + juce::String (100.0 * eq.loopWidth, 1) + "% (expected above 1%)");
+            }
+
+            std::cout << "Results view: the EQ's response graph\n";
+            {
+                // The line must go through the right pixels: at each frequency, the measured value where the axes put it.
+                Plot plot;
+                plot.setSize (900, 450);
+                plots::response (plot, eq48);
+                const auto image = plot.createComponentSnapshot (plot.getLocalBounds(), false, 1.0f);
+                const juce::Colour line (0xffff9933);
+
+                const auto lineNear = [&image, line] (float x, float y)
+                {
+                    for (int dx = -2; dx <= 2; ++dx)
+                        for (int dy = -2; dy <= 2; ++dy)
+                        {
+                            const auto c = image.getPixelAt (juce::roundToInt (x) + dx, juce::roundToInt (y) + dy);
+
+                            if (std::abs (c.getRed() - line.getRed()) + std::abs (c.getGreen() - line.getGreen())
+                                    + std::abs (c.getBlue() - line.getBlue()) < 60)
+                                return true;
+                        }
+
+                    return false;
+                };
+
+                juce::String found;
+                auto allOnLine = true, noneOffLine = true;
+
+                for (const auto hz : { 50.0, 100.0, 1000.0, 5000.0 })
+                {
+                    const auto x = plot.xFor (hz), y = plot.yFor (responseAt (eq48, hz));
+                    const auto on = lineNear (x, y), below = lineNear (x, y + 25.0f);
+                    allOnLine = allOnLine && on;
+                    noneOffLine = noneOffLine && ! below;
+                    found << juce::String (hz, 0) << " Hz at (" << juce::roundToInt (x) << ", " << juce::roundToInt (y) << ")"
+                          << (on ? "" : " NOT ON THE LINE") << (below ? " ALSO 25 BELOW" : "") << "  ";
+                }
+
+                const auto ok = allOnLine && noneOffLine;
+                check (ok, "the line is drawn at the measured values: " + found + "and not 25 pixels below them");
+
+                // The axes themselves, from the plot area alone: top of the range at the top edge, louder is higher,
+                // and 1 kHz on the log axis at log (1000 / 20) / log (top / 20) of the width.
+                const auto area = plot.plotArea();
+                const auto x1k = area.getX() + area.getWidth() * (float) (std::log (1000.0 / 20.0) / std::log (plot.xMax / 20.0));
+                check (std::abs (plot.yFor (plot.yMax) - area.getY()) < 0.01f && std::abs (plot.yFor (plot.yMin) - area.getBottom()) < 0.01f
+                           && std::abs (plot.xFor (20.0) - area.getX()) < 0.01f && std::abs (plot.xFor (1000.0) - x1k) < 0.01f,
+                       "the axes: " + juce::String (plot.yMax, 0) + " dB at the top edge (y " + juce::String (plot.yFor (plot.yMax), 1)
+                           + ", edge " + juce::String (area.getY(), 1) + "), 1 kHz at x " + juce::String (plot.xFor (1000.0), 1)
+                           + " (expected " + juce::String (x1k, 1) + ")");
+
+                if (! ok)
+                {
+                    const auto file = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("inspector-check-response.png");
+                    file.deleteFile();
+                    juce::FileOutputStream stream (file);
+                    juce::PNGImageFormat().writeImageToStream (image, stream);
+                    std::cout << "        (the picture: " << file.getFullPathName() << ")\n";
+                }
             }
 
             std::cout << "Measure: Clip (clip (4 x input) at +-0.5)\n";
@@ -727,6 +817,60 @@ int main (int argc, char* argv[])
 
             const auto again = inspector.measureNow ({}, nullptr);
             check (sameResults (clip, again), "measuring again gives exactly the same numbers");
+
+            std::cout << "Save report (into a temporary folder)\n";
+            {
+                check (report::defaultParent().getFileName() == "Inspector reports" && ! report::defaultParent().isAChildOf (repo),
+                       "reports go to " + report::defaultParent().getFullPathName() + ", outside the repo");
+
+                const auto folder = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("inspector-check-report");
+                folder.deleteRecursively();
+                const auto error = report::save (clip, folder);
+
+                juce::StringArray missing;
+
+                for (const auto* name : { "report.txt", "response.csv", "levels.csv", "curve.csv", "response.png", "gain.png",
+                                          "thd.png", "curve.png", "harmonics 100 Hz 0 dBFS.png", "harmonics 1000 Hz 0 dBFS.png",
+                                          "harmonics 3000 Hz 0 dBFS.png" })
+                    if (folder.getChildFile (name).getSize() == 0)
+                        missing.add (name);
+
+                check (error.isEmpty() && missing.isEmpty(), "writes all 11 files" + (missing.isEmpty() ? juce::String()
+                                                                                                         : ", missing: " + missing.joinIntoString (", "))
+                                                                 + error);
+
+                // The CSVs read back to the same numbers.
+                juce::StringArray responseLines, levelLines;
+                responseLines.addLines (folder.getChildFile ("response.csv").loadFileAsString().trim());
+                levelLines.addLines (folder.getChildFile ("levels.csv").loadFileAsString().trim());
+                double worst = 0.0;
+
+                for (int i = 1; i < responseLines.size() && (size_t) i <= clip.responseDb.size(); ++i)
+                    worst = std::max (worst, std::abs (juce::StringArray::fromTokens (responseLines[i], ",", {})[1].getDoubleValue()
+                                                       - clip.responseDb[(size_t) i - 1]));
+
+                const auto& point = clip.levelSweeps[1].points.back();  // 1 kHz, +6 dBFS
+                const auto row = juce::StringArray::fromTokens (levelLines[2 * (int) clip.levelSweeps[1].points.size()], ",", {});
+                check ((size_t) responseLines.size() == clip.responseHz.size() + 1 && worst < 1e-5
+                           && levelLines.size() == 1 + 3 * (int) measure::levelSweepDbs().size()
+                           && std::abs (row[3].getDoubleValue() - point.gainDb) < 1e-5 && row[1].getDoubleValue() == 6.0,
+                       "the CSVs hold the results: " + juce::String (responseLines.size() - 1) + " response points (off by at most "
+                           + juce::String (worst, 7) + " dB), " + juce::String (levelLines.size() - 1)
+                           + " level points; 1 kHz at +6 dBFS: gain " + row[3] + " dB");
+
+                const auto picture = juce::ImageFileFormat::loadFrom (folder.getChildFile ("response.png"));
+                check (picture.getWidth() == 900 && picture.getHeight() == 450,
+                       "response.png is a picture of 900 x 450: " + juce::String (picture.getWidth()) + " x "
+                           + juce::String (picture.getHeight()));
+                check (folder.getChildFile ("report.txt").loadFileAsString().contains ("do not publish"),
+                       "report.txt says not to publish it");
+
+                // Set INSPECTOR_KEEP_REPORT to look at the pictures afterwards.
+                if (juce::SystemStats::getEnvironmentVariable ("INSPECTOR_KEEP_REPORT", {}).isEmpty())
+                    folder.deleteRecursively();
+                else
+                    std::cout << "        (kept: " << folder.getFullPathName() << ")\n";
+            }
 
             std::cout << "Measure: Cancel\n";
             const auto cancelled = inspector.measureNow ({}, [] (double p) { return p < 0.1; });

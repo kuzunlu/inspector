@@ -52,8 +52,11 @@ target_sources(Inspector
         plugin/Source/LiveView.cpp
         plugin/Source/Measure.cpp
         plugin/Source/MeasurePanel.cpp
+        plugin/Source/Plot.cpp
         plugin/Source/PluginEditor.cpp
         plugin/Source/PluginProcessor.cpp
+        plugin/Source/Report.cpp
+        plugin/Source/ResultsView.cpp
         plugin/Source/SignalGenerator.cpp)
 
 target_compile_definitions(Inspector
@@ -118,8 +121,11 @@ target_sources(AnalyzerTest
         plugin/Source/LiveView.cpp
         plugin/Source/Measure.cpp
         plugin/Source/MeasurePanel.cpp
+        plugin/Source/Plot.cpp
         plugin/Source/PluginEditor.cpp
         plugin/Source/PluginProcessor.cpp
+        plugin/Source/Report.cpp
+        plugin/Source/ResultsView.cpp
         plugin/Source/SignalGenerator.cpp
         tests/AnalyzerTest.cpp)
 

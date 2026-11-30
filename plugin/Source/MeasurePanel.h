@@ -1,10 +1,12 @@
 #pragma once
 
 #include "PluginProcessor.h"
+#include "ResultsView.h"
 
 #include <juce_gui_basics/juce_gui_basics.h>
 
-// The Measure panel: sample rate, block size, Start / Cancel, the progress, and the results as text.
+// The Measure panel: sample rate, block size, Start / Cancel, the progress, the results (graphs and numbers), and
+// saving them as a report.
 class MeasurePanel final : public juce::Component,
                            private juce::Timer
 {
@@ -18,13 +20,15 @@ public:
 private:
     void timerCallback() override;
     void startOrCancel();
+    void saveReport();
 
     InspectorProcessor& processor;
     juce::ComboBox rateBox, blockBox;
     juce::Label rateLabel { {}, "Sample rate" }, blockLabel { {}, "Block size" }, progressLabel;
-    juce::TextButton startButton { "Measure" };
-    juce::TextEditor resultsText;
+    juce::TextButton startButton { "Measure" }, saveButton { "Save report" }, showButton { "Show report" };
+    ResultsView resultsView;
     std::shared_ptr<const measure::Results> shownResults;
+    juce::File lastReport;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (MeasurePanel)
 };

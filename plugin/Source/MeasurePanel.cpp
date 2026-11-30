@@ -1,5 +1,7 @@
 #include "MeasurePanel.h"
 
+#include "Report.h"
+
 namespace
 {
 const int rates[] { 44100, 48000, 88200, 96000 };
@@ -22,16 +24,19 @@ MeasurePanel::MeasurePanel (InspectorProcessor& p)
     rateBox.onChange = [this] { processor.measureSettings.sampleRate = rateBox.getSelectedId(); };
     blockBox.onChange = [this] { processor.measureSettings.blockSize = blockBox.getSelectedId(); };
     startButton.onClick = [this] { startOrCancel(); };
+    saveButton.onClick = [this] { saveReport(); };
+    showButton.onClick = [this] { lastReport.revealToUser(); };
+    saveButton.setEnabled (false);
+    showButton.setEnabled (false);
+    progressLabel.setJustificationType (juce::Justification::topLeft);
 
-    resultsText.setMultiLine (true);
-    resultsText.setReadOnly (true);
-    resultsText.setScrollbarsShown (true);
-    resultsText.setFont (juce::Font (juce::FontOptions (juce::Font::getDefaultMonospacedFontName(), 13.0f, juce::Font::plain)));
-    resultsText.setText ("Measure plays test signals through the plugin (offline, not in real time) and shows what "
-                         "comes out. Set the plugin's knobs first. Live audio is silent while it measures.");
+    resultsView.setText ("Measure plays test signals through the plugin (offline, not in real time) and shows what "
+                         "comes out. Set the plugin's knobs first. Live audio is silent while it measures.\n\n"
+                         "Save report puts the graphs, the numbers and the data (CSV) in a new folder in\n"
+                         + report::defaultParent().getFullPathName() + "\n(outside any project, on purpose).");
 
     for (auto* c : std::initializer_list<juce::Component*> { &rateLabel, &rateBox, &blockLabel, &blockBox, &startButton,
-                                                              &progressLabel, &resultsText })
+                                                              &progressLabel, &saveButton, &showButton, &resultsView })
         addAndMakeVisible (c);
 }
 
@@ -45,7 +50,7 @@ void MeasurePanel::resized()
     auto area = getLocalBounds().reduced (6);
     auto left = area.removeFromLeft (170);
     area.removeFromLeft (6);
-    resultsText.setBounds (area);
+    resultsView.setBounds (area);
 
     rateLabel.setBounds (left.removeFromTop (20));
     rateBox.setBounds (left.removeFromTop (26));
@@ -55,7 +60,10 @@ void MeasurePanel::resized()
     left.removeFromTop (12);
     startButton.setBounds (left.removeFromTop (30));
     left.removeFromTop (6);
-    progressLabel.setBounds (left.removeFromTop (40));
+    progressLabel.setBounds (left.removeFromTop (70));
+    showButton.setBounds (left.removeFromBottom (28));
+    left.removeFromBottom (6);
+    saveButton.setBounds (left.removeFromBottom (28));
 }
 
 void MeasurePanel::visibilityChanged()
@@ -78,6 +86,23 @@ void MeasurePanel::startOrCancel()
     progressLabel.setText (error, juce::dontSendNotification);
 }
 
+void MeasurePanel::saveReport()
+{
+    if (shownResults == nullptr)
+        return;
+
+    const auto folder = report::newFolder (*shownResults);
+    const auto error = report::save (*shownResults, folder);
+
+    if (error.isEmpty())
+    {
+        lastReport = folder;
+        showButton.setEnabled (true);
+    }
+
+    progressLabel.setText (error.isEmpty() ? "Saved: " + folder.getFileName() : error, juce::dontSendNotification);
+}
+
 void MeasurePanel::timerCallback()
 {
     const auto busy = processor.isMeasuring();
@@ -94,7 +119,8 @@ void MeasurePanel::timerCallback()
     if (results != nullptr && results != shownResults)
     {
         shownResults = results;
-        resultsText.setText (results->summary());
+        resultsView.setResults (results);
+        saveButton.setEnabled (results->error.isEmpty() && ! results->cancelled);
         progressLabel.setText (results->cancelled ? "Cancelled" : "Done", juce::dontSendNotification);
     }
 }

@@ -156,6 +156,11 @@ LiveFrame LiveView::analyse (std::vector<float> in, std::vector<float> out, doub
 
 void LiveView::timerCallback()
 {
+    update();
+}
+
+void LiveView::update()
+{
     if (! processor.liveTap.read (in, out, samples))
         return;
 
@@ -247,7 +252,9 @@ void LiveView::paintSpectrum (juce::Graphics& g, juce::Rectangle<float> area) co
 
     const auto drawSpectrum = [&] (const analysis::Spectrum& s, juce::Colour colour)
     {
+        // (Not path.isEmpty(): a path with only its start point still counts as empty.)
         juce::Path path;
+        auto started = false;
 
         for (size_t b = 1; b < s.amplitude.size(); ++b)
         {
@@ -258,10 +265,12 @@ void LiveView::paintSpectrum (juce::Graphics& g, juce::Rectangle<float> area) co
 
             const juce::Point<float> point (xFor (hz), yFor (analysis::toDb (s.amplitude[b])));
 
-            if (path.isEmpty())
-                path.startNewSubPath (point);
-            else
+            if (started)
                 path.lineTo (point);
+            else
+                path.startNewSubPath (point);
+
+            started = true;
         }
 
         g.setColour (colour);
