@@ -53,7 +53,8 @@ target_sources(Inspector
         plugin/Source/Measure.cpp
         plugin/Source/MeasurePanel.cpp
         plugin/Source/PluginEditor.cpp
-        plugin/Source/PluginProcessor.cpp)
+        plugin/Source/PluginProcessor.cpp
+        plugin/Source/SignalGenerator.cpp)
 
 target_compile_definitions(Inspector
     PUBLIC
@@ -119,6 +120,7 @@ target_sources(AnalyzerTest
         plugin/Source/MeasurePanel.cpp
         plugin/Source/PluginEditor.cpp
         plugin/Source/PluginProcessor.cpp
+        plugin/Source/SignalGenerator.cpp
         tests/AnalyzerTest.cpp)
 
 target_compile_definitions(AnalyzerTest

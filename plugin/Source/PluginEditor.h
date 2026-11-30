@@ -44,7 +44,7 @@ private:
     LiveView liveView { processor };
     MeasurePanel measurePanel { processor };
 
-    static constexpr int barHeight = 36, liveHeight = 240, measureHeight = 360;
+    static constexpr int barHeight = 36, liveHeight = 276, measureHeight = 360;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (InspectorEditor)
 };

@@ -4,6 +4,7 @@
 
 #include "LiveTap.h"
 #include "Measure.h"
+#include "SignalGenerator.h"
 
 #include <atomic>
 #include <memory>
@@ -54,6 +55,9 @@ public:
 
     // The newest input and output, for the live view (the audio thread writes it, the message thread reads it).
     LiveTap liveTap;
+
+    // Live mode's test signals: while one is chosen, it replaces the input.
+    SignalGenerator generator;
 
     // What the window shows under the plugin (kept while the window is closed).
     enum class Panel { none, live, measure };

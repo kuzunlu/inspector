@@ -18,6 +18,117 @@ LiveView::LiveView (InspectorProcessor& p)
     : processor (p)
 {
     setOpaque (true);
+    auto& generator = processor.generator;
+
+    source.addItem ("Input (guitar)", (int) Kind::input + 1);
+    source.addItem ("Sine", (int) Kind::sine + 1);
+    source.addItem ("Two tones", (int) Kind::twoTones + 1);
+    source.addItem ("Level ramp (-60 dBFS up and down, 3 s each way)", (int) Kind::ramp + 1);
+    source.addItem ("Bursts (0.2 s loud, 0.8 s 30 dB softer)", (int) Kind::bursts + 1);
+    source.addItem ("DI file (loop)", (int) Kind::file + 1);
+    source.setSelectedId ((int) generator.kind.load() + 1, juce::dontSendNotification);
+    source.onChange = [this] { sourceChanged(); };
+
+    for (auto* slider : { &frequency, &frequency2 })
+    {
+        slider->setSliderStyle (juce::Slider::LinearBar);
+        slider->setRange (20.0, 20000.0, 1.0);
+        slider->setSkewFactorFromMidPoint (1000.0);
+        slider->setTextValueSuffix (" Hz");
+    }
+
+    frequency.setValue (generator.hz.load(), juce::dontSendNotification);
+    frequency2.setValue (generator.hz2.load(), juce::dontSendNotification);
+    frequency.onValueChange = [this] { processor.generator.hz = frequency.getValue(); };
+    frequency2.onValueChange = [this] { processor.generator.hz2 = frequency2.getValue(); };
+
+    // The level slider is the peak level for a test signal, and the gain for a file.
+    level.setSliderStyle (juce::Slider::LinearBar);
+    level.onValueChange = [this]
+    {
+        if (processor.generator.kind.load() == Kind::file)
+            processor.generator.fileGainDb = level.getValue();
+        else
+            processor.generator.levelDb = level.getValue();
+    };
+
+    loadFileButton.onClick = [this] { chooseFile(); };
+    fileName.setText (generator.getFile().getFileName(), juce::dontSendNotification);
+
+    for (auto* c : std::initializer_list<juce::Component*> { &source, &frequency, &frequency2, &level, &loadFileButton,
+                                                              &fileName })
+        addChildComponent (c);
+
+    source.setVisible (true);
+    sourceChanged();
+}
+
+void LiveView::sourceChanged()
+{
+    auto& generator = processor.generator;
+    const auto kind = (Kind) (source.getSelectedId() - 1);
+    generator.kind = kind;
+
+    const auto isFile = kind == Kind::file;
+    frequency.setVisible (kind != Kind::input && ! isFile);
+    frequency2.setVisible (kind == Kind::twoTones);
+    level.setVisible (kind != Kind::input);
+    loadFileButton.setVisible (isFile);
+    fileName.setVisible (isFile);
+
+    if (isFile)
+    {
+        level.setRange (-24.0, 24.0, 0.1);
+        level.setTextValueSuffix (" dB gain");
+        level.setValue (generator.fileGainDb.load(), juce::dontSendNotification);
+    }
+    else
+    {
+        level.setRange (-60.0, 6.0, 0.1);
+        level.setTextValueSuffix (" dBFS peak");
+        level.setValue (generator.levelDb.load(), juce::dontSendNotification);
+    }
+
+    resized();
+}
+
+void LiveView::chooseFile()
+{
+    chooser = std::make_unique<juce::FileChooser> ("Choose a DI recording", juce::File(), "*.wav;*.aif;*.aiff;*.flac");
+    chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
+                          [this] (const juce::FileChooser& fc)
+                          {
+                              const auto file = fc.getResult();
+
+                              if (file == juce::File())
+                                  return;
+
+                              const auto error = processor.generator.loadFile (file);
+                              fileName.setText (error.isEmpty() ? file.getFileName() : error, juce::dontSendNotification);
+                          });
+}
+
+void LiveView::resized()
+{
+    auto row = getLocalBounds().removeFromTop (controlsHeight).reduced (6, 4);
+    source.setBounds (row.removeFromLeft (200));
+    row.removeFromLeft (6);
+
+    if (loadFileButton.isVisible())
+    {
+        loadFileButton.setBounds (row.removeFromLeft (100));
+        row.removeFromLeft (6);
+        level.setBounds (row.removeFromLeft (170));
+        row.removeFromLeft (6);
+        fileName.setBounds (row);
+        return;
+    }
+
+    frequency.setBounds (row.removeFromLeft (150));
+    row.removeFromLeft (6);
+    frequency2.setBounds (row.removeFromLeft (150));
+    row.removeFromLeft (6);
+    level.setBounds (row.removeFromLeft (170));
 }
 
 void LiveView::visibilityChanged()
@@ -56,7 +167,7 @@ void LiveView::timerCallback()
 void LiveView::paint (juce::Graphics& g)
 {
     g.fillAll (juce::Colour (0xff1e1e1e));
-    auto area = getLocalBounds().toFloat().reduced (6.0f);
+    auto area = getLocalBounds().withTrimmedTop (controlsHeight).toFloat().reduced (6.0f, 0.0f).withTrimmedBottom (6.0f);
     const auto curve = area.removeFromLeft (area.getHeight());
     area.removeFromLeft (6.0f);
     const auto levels = area.removeFromRight (170.0f);

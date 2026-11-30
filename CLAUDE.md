@@ -32,7 +32,9 @@ the project.
   plugin code "Insp" (never change it). `PluginProcessor` (hosting, state), `PluginEditor` (window), `LiveTap`
   (ring buffer: audio thread writes input before and output after the plugin, channel 1 only, lined up by the
   plugin's latency), `LiveView` (curve, spectra, levels), `Analysis` (spectrum, sine level, peak, RMS; no GUI),
-  `Measure` (the offline measurements; no GUI), `MeasurePanel` (Measure's settings, progress and results text).
+  `Measure` (the offline measurements; no GUI), `MeasurePanel` (Measure's settings, progress and results text),
+  `SignalGenerator` (live mode's test signals: on the audio thread, before the tap and the plugin, it replaces
+  the input in every input channel; a DI file is swapped in under a SpinLock the audio thread only tries).
 - `testfx/Source/`: Inspector Test FX, a VST3 only for the checks (plugin code "Itfx"). Its modes are simple and
   fixed (planned: eq alone, hard clip, eq -> clip -> eq, bias-shift memory, compressor/sag, gate), so a FAIL always
   means Inspector is wrong. Change its numbers only on purpose, together with the checks. Today: mode -> gain ->
@@ -76,7 +78,9 @@ projects. It may be used as a manual "real world" test, never in check.bat (the 
    The harmonic responses from the sweep come with step 8's sweeps at several levels.)
 5b. Live signal generator (the user's wish, after step 5): a Source menu in live mode that replaces the guitar
    input: sine, two tones, level ramp / bursts, the user's own DI file (WAV) in a loop. Level in dBFS, frequency
-   where it makes sense. Step 5's Measure can share the signal code.
+   where it makes sense. (done: ramp -60 dBFS to the level in 3 s and back; bursts 0.2 s loud then 30 dB softer
+   every 1 s; two tones each at half the level; the file's first channel, read between samples at its own rate.
+   Measure keeps its own signals: they must start at sample 0 with phase 0 for the exact checks.)
 6. Results view and "Save report" (outside the repo).
 7. AnalyzerTest + check.bat against Inspector Test FX's modes, including the live curve.
 8. Later: sweeps at several levels (EQ before against after the clipper), memory tests (steps, bursts,

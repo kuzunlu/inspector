@@ -427,6 +427,134 @@ int main (int argc, char* argv[])
     }
 
     {
+        std::cout << "Live signal generator, alone (48 kHz)\n";
+        SignalGenerator generator;
+        generator.prepare (rate);
+
+        // n samples of the chosen signal.
+        const auto render = [&generator] (SignalGenerator::Kind kind, double seconds)
+        {
+            generator.kind = SignalGenerator::Kind::input;
+            generator.render (nullptr, 0);  // so the next signal starts from its beginning
+            generator.kind = kind;
+            std::vector<float> x ((size_t) std::lround (seconds * rate));
+
+            for (size_t start = 0; start < x.size(); start += (size_t) block)
+                generator.render (x.data() + start, (int) std::min ((size_t) block, x.size() - start));
+
+            return x;
+        };
+
+        // The sine's level at this time: the peak of one period (1 ms) around it, in dBFS.
+        const auto levelAt = [] (const std::vector<float>& x, double seconds)
+        {
+            const auto centre = (int) std::lround (seconds * rate);
+            return analysis::toDb (analysis::peak (x.data() + centre - 24, 48));
+        };
+
+        const auto toneDb = [] (const std::vector<float>& x, double hz)
+        {
+            const auto n = 8192;
+            return analysis::toDb (analysis::sineAmplitude (analysis::spectrum (x.data() + x.size() - n, n, rate), hz));
+        };
+
+        generator.hz = 1000.0;
+        generator.hz2 = 1200.0;
+        generator.levelDb = -20.0;
+
+        const auto sine = render (SignalGenerator::Kind::sine, 0.5);
+        check (std::abs (toneDb (sine, 1000.0) + 20.0) < 0.01,
+               "sine 1 kHz at -20 dBFS: " + juce::String (toneDb (sine, 1000.0), 3) + " dBFS (expected -20.000)");
+
+        const auto twoTones = render (SignalGenerator::Kind::twoTones, 0.5);
+        const auto peakDb = analysis::toDb (analysis::peak (twoTones.data(), (int) twoTones.size()));
+        check (std::abs (toneDb (twoTones, 1000.0) + 26.021) < 0.01 && std::abs (toneDb (twoTones, 1200.0) + 26.021) < 0.01
+                   && peakDb <= -20.0 && peakDb > -20.1,
+               "two tones at -20 dBFS: 1 kHz " + juce::String (toneDb (twoTones, 1000.0), 3) + ", 1.2 kHz "
+                   + juce::String (toneDb (twoTones, 1200.0), 3) + " dBFS, peak " + juce::String (peakDb, 3)
+                   + " (expected -26.021 each, peak -20)");
+
+        const auto ramp = render (SignalGenerator::Kind::ramp, 6.0);
+        juce::String rampText;
+        double rampError = 0.0;
+
+        // Straight in dB: -60 + 40 x t / 3 going up, and back down after 3 s.
+        for (const auto [seconds, expected] : { std::pair { 0.01, -59.867 }, std::pair { 1.5, -40.0 },
+                                                std::pair { 2.99, -20.133 }, std::pair { 4.5, -40.0 } })
+        {
+            rampText << juce::String (levelAt (ramp, seconds), 2) << " ";
+            rampError = std::max (rampError, std::abs (levelAt (ramp, seconds) - expected));
+        }
+
+        check (rampError < 0.05, "level ramp to -20 dBFS at 0.01, 1.5, 2.99, 4.5 s: " + rampText
+                                     + "dBFS (expected -59.87 -40.00 -20.13 -40.00)");
+
+        const auto bursts = render (SignalGenerator::Kind::bursts, 1.5);
+        const auto burst1 = levelAt (bursts, 0.1), soft = levelAt (bursts, 0.5), burst2 = levelAt (bursts, 1.1);
+        check (std::abs (burst1 + 20.0) < 0.01 && std::abs (soft + 50.0) < 0.01 && std::abs (burst2 + 20.0) < 0.01,
+               "bursts at -20 dBFS at 0.1, 0.5, 1.1 s: " + juce::String (burst1, 2) + " " + juce::String (soft, 2) + " "
+                   + juce::String (burst2, 2) + " dBFS (expected -20 -50 -20)");
+
+        // A DI file: 0.5 s of 440 Hz at -12 dBFS, at 44.1 kHz (a whole number of periods, so the loop has no seam).
+        const auto wav = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("inspector-check-di.wav");
+        {
+            juce::AudioBuffer<float> di (1, 22050);
+
+            for (int i = 0; i < di.getNumSamples(); ++i)
+                di.setSample (0, i, (float) (juce::Decibels::decibelsToGain (-12.0)
+                                             * std::sin (juce::MathConstants<double>::twoPi * 440.0 * i / 44100.0)));
+
+            wav.deleteFile();
+            std::unique_ptr<juce::OutputStream> stream = std::make_unique<juce::FileOutputStream> (wav);
+            auto writer = juce::WavAudioFormat().createWriterFor (stream, juce::AudioFormatWriterOptions{}
+                                                                              .withSampleRate (44100.0)
+                                                                              .withNumChannels (1)
+                                                                              .withBitsPerSample (24));
+            writer->writeFromAudioSampleBuffer (di, 0, di.getNumSamples());
+        }
+
+        const auto loadError = generator.loadFile (wav);
+        generator.fileGainDb = -6.0;
+        const auto file = render (SignalGenerator::Kind::file, 1.5);  // three times round the loop
+        check (loadError.isEmpty() && std::abs (toneDb (file, 440.0) + 18.0) < 0.05,
+               "DI file (440 Hz at -12 dBFS, 44.1 kHz) with -6 dB gain, played at 48 kHz in a loop: "
+                   + juce::String (toneDb (file, 440.0), 3) + " dBFS (expected -18.0)" + loadError);
+        check (generator.loadFile (wav.getSiblingFile ("not-there.wav")).isNotEmpty(), "a file that is not there: says why");
+        wav.deleteFile();
+    }
+
+    {
+        std::cout << "Live signal generator through Inspector (Test FX at -6 dB)\n";
+        InspectorProcessor inspector;
+        inspector.loadPlugin (testFxFile);
+
+        if (auto* testFx = inspector.getPlugin())
+        {
+            setParameter (*testFx, "Gain", 0.375f);  // -6 dB
+            inspector.generator.hz = 500.0;
+            inspector.generator.levelDb = -20.0;
+            inspector.generator.kind = SignalGenerator::Kind::sine;
+            play (inspector);  // its own 1 kHz input is replaced by the 500 Hz sine
+
+            std::vector<float> in, out;
+            inspector.liveTap.read (in, out, LiveView::samples);
+            const auto frame = LiveView::analyse (in, out, rate);
+            const auto in500 = analysis::toDb (analysis::sineAmplitude (frame.inSpectrum, 500.0));
+            const auto out500 = analysis::toDb (analysis::sineAmplitude (frame.outSpectrum, 500.0));
+            const auto in1k = analysis::toDb (analysis::sineAmplitude (frame.inSpectrum, 1000.0));
+            check (std::abs (in500 + 20.0) < 0.01 && std::abs (out500 + 26.0) < 0.01 && in1k < -100.0,
+                   "the 500 Hz sine replaces the input: in " + juce::String (in500, 3) + ", out " + juce::String (out500, 3)
+                       + " dBFS, the input's own 1 kHz " + juce::String (in1k, 1)
+                       + " dBFS (expected -20, -26, below -100)");
+
+            inspector.generator.kind = SignalGenerator::Kind::input;
+            const auto back = play (inspector);
+            check (std::abs (back.gainDb + 6.0) < 0.001,
+                   "back to the input: gain " + gainText (back.gainDb) + " (expected -6.000 dB)");
+        }
+    }
+
+    {
         std::cout << "Measure: Inspector Test FX at -6 dB with 100 samples of latency\n";
         InspectorProcessor inspector;
         inspector.loadPlugin (testFxFile);

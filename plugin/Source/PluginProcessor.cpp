@@ -46,6 +46,7 @@ void InspectorProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     const juce::ScopedLock lock (pluginLock);
     currentRate = sampleRate;
     currentBlock = samplesPerBlock;
+    generator.prepare (sampleRate);
 
     // While measuring, the measuring has the plugin: it is prepared for these settings when the measuring ends.
     // (No setRateAndBufferSizeDetails first: a JUCE-hosted VST3 that is already active would then see "nothing
@@ -85,7 +86,13 @@ void InspectorProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::M
 {
     juce::ScopedNoDenormals noDenormals;
     const auto n = buffer.getNumSamples();
-    const auto tap = getTotalNumInputChannels() > 0 && getTotalNumOutputChannels() > 0;
+    const auto numIn = getTotalNumInputChannels();
+    const auto tap = numIn > 0 && getTotalNumOutputChannels() > 0;
+
+    // A chosen test signal replaces the input, in every input channel.
+    if (numIn > 0 && generator.render (buffer.getWritePointer (0), n))
+        for (int ch = 1; ch < numIn; ++ch)
+            buffer.copyFrom (ch, 0, buffer, 0, 0, n);
 
     if (tap)
         liveTap.writeInput (buffer.getReadPointer (0), n);
