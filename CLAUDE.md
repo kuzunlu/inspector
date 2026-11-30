@@ -1,0 +1,64 @@
+# Inspector
+
+A JUCE app and VST3 plugin that loads another plugin (VST3) and measures it from the OUTSIDE, like an engineer
+measures a real pedal: known test signals in, compare what comes out, then fit a simple model and explain it
+section by section ("EQ, then a clipping curve, then EQ, plus a memory effect"). The user's goal: to LEARN what
+effects in closed plugins (for example Neural DSP's overdrives) really do.
+
+**Never publish measured models of paid plugins.** The repo is PUBLIC, so measured reports and fits of other
+plugins never go in git: Inspector saves them outside the repo by default, and `.gitignore` blocks `reports/`.
+Only numbers measured on Inspector Test FX (our own plugin) may be committed.
+
+## Commands
+
+C++ (JUCE 9.0.5 as a git submodule in `libs/JUCE`, commit d60b7a7, the same as custom-amp; Build Tools 18 is installed):
+
+```
+build.bat                                                   # Inspector (VST3 + app), Inspector Test FX, AnalyzerTest
+build.bat --target AnalyzerTest                             # only one target (and what it needs)
+build\AnalyzerTest_artefacts\Release\AnalyzerTest.exe .     # the checks
+check.bat                                                   # EVERY check: build, then AnalyzerTest
+```
+
+Clone with `git submodule update --init` to get JUCE.
+`C:\Python314\python.exe` (NumPy, Pillow, OpenCV) may be used for one-off measuring in the scratchpad, never in
+the project.
+
+## Layout
+
+- `plugin/Source/`: Inspector (one target, VST3 + Standalone). Company "Kursat", manufacturer code "Kurs",
+  plugin code "Insp" (never change it).
+- `testfx/Source/`: Inspector Test FX, a VST3 only for the checks (plugin code "Itfx"). Its modes are simple and
+  fixed (planned: eq alone, hard clip, eq -> clip -> eq, bias-shift memory, compressor/sag, gate), so a FAIL always
+  means Inspector is wrong. Change its numbers only on purpose, together with the checks.
+- `tests/AnalyzerTest.cpp`: the checks.
+
+custom-amp (C:\custom-amp) is NOT part of this project. It was only an example of how the user sets up and releases
+projects. It may be used as a manual "real world" test, never in check.bat (the user keeps changing it).
+
+## Habits (keep them)
+
+- Checks print "ok"/"FAIL" lines with the measured number and the expected one.
+- Every check must FAIL when the thing it tests is switched off. Try that once for each new check.
+- Report measured numbers, not "it sounds right". The user often can not listen while we work.
+- No Python in the project.
+- Releases are made locally with a `release.ps1` (no GitHub Actions minutes). Pushing a tag is the publishing step:
+  always ask the user first.
+
+## The plan
+
+1. Setup: git, JUCE, CMake, build.bat, check.bat, this file, .gitignore. (done)
+2. One target, VST3 + Standalone, named "Inspector". (done: passes audio through)
+3. Load a VST3 and show its editor; live audio passes through it.
+4. Live mode for guitar: live input-to-output curve, input and output spectrum, levels. The audio thread only copies
+   input and output into a ring buffer (no allocation); the screen reads it about 30 times a second.
+5. Offline Measure (live audio stops; one thread, chosen sample rate and block size, so results repeat exactly):
+   latency (a click, cross-correlation), small-signal response (Farina sweep at -40 dBFS, harmonic responses from
+   the same sweep), level sweep at 100 Hz / 1 kHz / 3 kHz (gain, THD, H2-H9, even against odd; harmonics like
+   custom-amp's SignalView: Blackman-Harris window, ADD the power of the bins around each harmonic), and the
+   input-to-output curve (say when it is a loop, not a line).
+6. Results view and "Save report" (outside the repo).
+7. AnalyzerTest + check.bat against Inspector Test FX's modes, including the live curve.
+8. Later: sweeps at several levels (EQ before against after the clipper), memory tests (steps, bursts,
+   loud-then-soft, gate), intermod, aliasing, noise floor, the Wiener-Hammerstein fit with its error in dB,
+   export the fit as a custom-amp preset (to A/B it), release.ps1.

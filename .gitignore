@@ -1,0 +1,7 @@
+build/
+out/
+.vs/
+*.wav
+# Measured reports and fits never go in git: the repo is public, and measured models of paid plugins are never
+# published. Inspector saves them outside the repo; this catches one that ends up here anyway.
+reports/
