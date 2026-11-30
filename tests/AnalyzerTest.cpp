@@ -193,6 +193,18 @@ ExactClip exactClip (double hz, double db, double sampleRate)
     return e;
 }
 
+// values[i] at the hz[i] nearest to `at`.
+double valueNear (const std::vector<double>& hz, const std::vector<double>& values, double at)
+{
+    size_t best = 0;
+
+    for (size_t i = 0; i < hz.size(); ++i)
+        if (std::abs (hz[i] - at) < std::abs (hz[best] - at))
+            best = i;
+
+    return values.empty() ? 0.0 : values[best];
+}
+
 // The response at the 1/24-octave point nearest to hz.
 double responseAt (const measure::Results& r, double hz)
 {
@@ -665,7 +677,7 @@ int main (int argc, char* argv[])
             setParameter (*testFx, "Gain", 0.5f);  // 0 dB
             setParameter (*testFx, "Latency", 0.0f);
             setParameter (*testFx, "Report latency", 1.0f);
-            setParameter (*testFx, "Mode", 0.5f);  // EQ
+            setParameter (*testFx, "Mode", 1.0f / 3.0f);  // EQ (Mode: Gain, EQ, Clip, EQ clip EQ = 0, 1/3, 2/3, 1)
             play (inspector);
 
             measure::Results eq48;
@@ -689,6 +701,11 @@ int main (int argc, char* argv[])
                     check (eq.isLoop(), "input-to-output curve is a loop (the high-pass turns the phase at 50 Hz): gap "
                                             + juce::String (100.0 * eq.loopWidth, 1) + "% (expected above 1%)");
             }
+
+            check (! eq48.clipsEnoughToSplit() && eq48.loudCompressionDb < 0.05 && eq48.eqChangeDb < 0.05,
+                   "EQ alone, sweeps from -40 to 0 dBFS: gain drops " + juce::String (eq48.loudCompressionDb, 3)
+                       + " dB, shape changes " + juce::String (eq48.eqChangeDb, 3)
+                       + " dB: \"hardly clips, can not be told\" (expected below 0.05 and 0.05)");
 
             std::cout << "Results view: the EQ's response graph\n";
             {
@@ -751,7 +768,7 @@ int main (int argc, char* argv[])
             }
 
             std::cout << "Measure: Clip (clip (4 x input) at +-0.5)\n";
-            setParameter (*testFx, "Mode", 1.0f);  // Clip
+            setParameter (*testFx, "Mode", 2.0f / 3.0f);  // Clip
             play (inspector);
             const auto clip = inspector.measureNow ({}, nullptr);
 
@@ -818,6 +835,60 @@ int main (int argc, char* argv[])
             const auto again = inspector.measureNow ({}, nullptr);
             check (sameResults (clip, again), "measuring again gives exactly the same numbers");
 
+            check (clip.clipsEnoughToSplit() && ! clip.hasEqBeforeClipping(),
+                   "Clip alone, sweeps from -40 to 0 dBFS: gain drops " + juce::String (clip.loudCompressionDb, 2)
+                       + " dB, shape changes " + juce::String (clip.eqChangeDb, 3)
+                       + " dB: \"any EQ is after the clipping\" (expected at least 3, below 1)");
+
+            std::cout << "Measure: EQ clip EQ (that EQ, clip (4 x), low-pass 3 kHz): where is the EQ?\n";
+            setParameter (*testFx, "Mode", 1.0f);  // EQ clip EQ
+            play (inspector);
+            const auto split = inspector.measureNow ({}, nullptr);
+            {
+                // The truth: before = Test FX's EQ (0 dB at 1 kHz), after = the 3 kHz low-pass with the rest of the
+                // small-signal gain (4 x and the EQ's own gain at 1 kHz), so before + after = the small-signal response.
+                using Coefficients = juce::dsp::IIR::Coefficients<double>;
+                const auto lowPass = Coefficients::makeLowPass (rate, 3000.0, 0.7071);
+                double worstBefore = 0.0, worstAfter = 0.0, beforeAt = 0.0, afterAt = 0.0;
+
+                for (size_t i = 0; i < split.responseHz.size(); ++i)
+                {
+                    const auto hz = split.responseHz[i];
+
+                    if (hz < 100.0 || hz > 3000.0)
+                        continue;
+
+                    const auto trueBefore = testFxEqDb (hz, rate) - testFxEqDb (1000.0, rate);
+                    const auto trueAfter = 20.0 * std::log10 (lowPass->getMagnitudeForFrequency (hz, rate) * 4.0)
+                                         + testFxEqDb (1000.0, rate);
+
+                    if (std::abs (split.preEqDb[i] - trueBefore) > worstBefore)
+                    {
+                        worstBefore = std::abs (split.preEqDb[i] - trueBefore);
+                        beforeAt = hz;
+                    }
+
+                    if (std::abs (split.postEqDb[i] - trueAfter) > worstAfter)
+                    {
+                        worstAfter = std::abs (split.postEqDb[i] - trueAfter);
+                        afterAt = hz;
+                    }
+                }
+
+                check (split.hasEqBeforeClipping(),
+                       "gain drops " + juce::String (split.loudCompressionDb, 1) + " dB, shape changes "
+                           + juce::String (split.eqChangeDb, 1) + " dB: \"there is EQ before the clipping\"");
+
+                // The guess is off where the clipping is not hard enough (the describing function is not yet 4 / pi r):
+                // about 0.1 dB here; and by aliasing, which grows toward 3 kHz: 0.27 dB at 2.5 kHz.
+                check (worstBefore < 0.5 && worstAfter < 0.5,
+                       "the guess from 100 Hz to 3 kHz: before off by at most " + juce::String (worstBefore, 2) + " dB (at "
+                           + juce::String (beforeAt, 0) + " Hz), after by " + juce::String (worstAfter, 2) + " dB (at "
+                           + juce::String (afterAt, 0) + " Hz) (expected below 0.5); at 200 Hz before "
+                           + juce::String (valueNear (split.responseHz, split.preEqDb, 200.0), 2) + " dB (true "
+                           + juce::String (testFxEqDb (200.0, rate) - testFxEqDb (1000.0, rate), 2) + ")");
+            }
+
             std::cout << "Save report (into a temporary folder)\n";
             {
                 check (report::defaultParent().getFileName() == "Inspector reports" && ! report::defaultParent().isAChildOf (repo),
@@ -825,17 +896,18 @@ int main (int argc, char* argv[])
 
                 const auto folder = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("inspector-check-report");
                 folder.deleteRecursively();
-                const auto error = report::save (clip, folder);
+                const auto error = report::save (split, folder);
 
                 juce::StringArray missing;
 
-                for (const auto* name : { "report.txt", "response.csv", "levels.csv", "curve.csv", "response.png", "gain.png",
-                                          "thd.png", "curve.png", "harmonics 100 Hz 0 dBFS.png", "harmonics 1000 Hz 0 dBFS.png",
+                for (const auto* name : { "report.txt", "response.csv", "response by level.csv", "levels.csv", "curve.csv",
+                                          "response.png", "response by level.png", "eq split.png", "gain.png", "thd.png",
+                                          "curve.png", "harmonics 100 Hz 0 dBFS.png", "harmonics 1000 Hz 0 dBFS.png",
                                           "harmonics 3000 Hz 0 dBFS.png" })
                     if (folder.getChildFile (name).getSize() == 0)
                         missing.add (name);
 
-                check (error.isEmpty() && missing.isEmpty(), "writes all 11 files" + (missing.isEmpty() ? juce::String()
+                check (error.isEmpty() && missing.isEmpty(), "writes all 14 files" + (missing.isEmpty() ? juce::String()
                                                                                                          : ", missing: " + missing.joinIntoString (", "))
                                                                  + error);
 
@@ -845,13 +917,13 @@ int main (int argc, char* argv[])
                 levelLines.addLines (folder.getChildFile ("levels.csv").loadFileAsString().trim());
                 double worst = 0.0;
 
-                for (int i = 1; i < responseLines.size() && (size_t) i <= clip.responseDb.size(); ++i)
+                for (int i = 1; i < responseLines.size() && (size_t) i <= split.responseDb.size(); ++i)
                     worst = std::max (worst, std::abs (juce::StringArray::fromTokens (responseLines[i], ",", {})[1].getDoubleValue()
-                                                       - clip.responseDb[(size_t) i - 1]));
+                                                       - split.responseDb[(size_t) i - 1]));
 
-                const auto& point = clip.levelSweeps[1].points.back();  // 1 kHz, +6 dBFS
-                const auto row = juce::StringArray::fromTokens (levelLines[2 * (int) clip.levelSweeps[1].points.size()], ",", {});
-                check ((size_t) responseLines.size() == clip.responseHz.size() + 1 && worst < 1e-5
+                const auto& point = split.levelSweeps[1].points.back();  // 1 kHz, +6 dBFS
+                const auto row = juce::StringArray::fromTokens (levelLines[2 * (int) split.levelSweeps[1].points.size()], ",", {});
+                check ((size_t) responseLines.size() == split.responseHz.size() + 1 && worst < 1e-5
                            && levelLines.size() == 1 + 3 * (int) measure::levelSweepDbs().size()
                            && std::abs (row[3].getDoubleValue() - point.gainDb) < 1e-5 && row[1].getDoubleValue() == 6.0,
                        "the CSVs hold the results: " + juce::String (responseLines.size() - 1) + " response points (off by at most "

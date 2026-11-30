@@ -1,7 +1,8 @@
 // Inspector Test FX: the plugin the checks measure. Its modes are simple and fixed, so the checks know exactly
 // what Inspector must find. The audio goes: mode -> gain -> delay (reported as latency, unless switched off).
 // Modes: Gain (nothing more), EQ (1st-order high-pass at 200 Hz, then a +6 dB peak at 1 kHz, Q 1),
-// Clip (clip (4 x input) at +-0.5, no oversampling). The defaults leave the audio exactly unchanged.
+// Clip (clip (4 x input) at +-0.5, no oversampling), EQ clip EQ (that EQ, then that clip, then a 2nd-order low-pass
+// at 3 kHz, Q 0.7071). The defaults leave the audio exactly unchanged.
 
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_dsp/juce_dsp.h>
@@ -22,7 +23,7 @@ public:
         addParameter (latency = new juce::AudioParameterInt (juce::ParameterID { "latency", 1 }, "Latency", 0, 4800, 0,
                                                              juce::AudioParameterIntAttributes().withLabel ("samples")));
         addParameter (mode = new juce::AudioParameterChoice (juce::ParameterID { "mode", 1 }, "Mode",
-                                                             juce::StringArray { "Gain", "EQ", "Clip" }, 0));
+                                                             juce::StringArray { "Gain", "EQ", "Clip", "EQ clip EQ" }, 0));
         addParameter (reportLatency = new juce::AudioParameterBool (juce::ParameterID { "report_latency", 1 },
                                                                     "Report latency", true));
     }
@@ -37,12 +38,16 @@ public:
         using Coefficients = juce::dsp::IIR::Coefficients<double>;
         const auto highPass = Coefficients::makeFirstOrderHighPass (sampleRate, 200.0);
         const auto peak = Coefficients::makePeakFilter (sampleRate, 1000.0, 1.0, juce::Decibels::decibelsToGain (6.0));
+        const auto lowPass = Coefficients::makeLowPass (sampleRate, 3000.0, 0.7071);
 
         for (auto& f : highPasses)
             f.coefficients = highPass;
 
         for (auto& f : peaks)
             f.coefficients = peak;
+
+        for (auto& f : lowPasses)
+            f.coefficients = lowPass;
 
         reset();
     }
@@ -56,6 +61,9 @@ public:
             f.reset();
 
         for (auto& f : peaks)
+            f.reset();
+
+        for (auto& f : lowPasses)
             f.reset();
     }
 
@@ -89,6 +97,18 @@ public:
             for (int ch = 0; ch < channels; ++ch)
                 for (int i = 0; i < n; ++i)
                     buffer.setSample (ch, i, juce::jlimit (-0.5f, 0.5f, 4.0f * buffer.getSample (ch, i)));
+        }
+        else if (mode->getIndex() == 3)
+        {
+            for (int ch = 0; ch < channels; ++ch)
+            {
+                for (int i = 0; i < n; ++i)
+                {
+                    const auto c = (size_t) ch;
+                    const auto pre = (float) peaks[c].processSample (highPasses[c].processSample (buffer.getSample (ch, i)));
+                    buffer.setSample (ch, i, (float) lowPasses[c].processSample (juce::jlimit (-0.5f, 0.5f, 4.0f * pre)));
+                }
+            }
         }
 
         buffer.applyGain (juce::Decibels::decibelsToGain (gainDb->get()));
@@ -161,7 +181,7 @@ private:
     int delaySamples = 0;
     juce::AudioBuffer<float> delayLine;
     int delayPos = 0;
-    std::array<juce::dsp::IIR::Filter<double>, 2> highPasses, peaks;
+    std::array<juce::dsp::IIR::Filter<double>, 2> highPasses, peaks, lowPasses;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (TestFxProcessor)
 };

@@ -9,13 +9,16 @@
 namespace plots
 {
 void response (Plot&, const measure::Results&);
+void levels (Plot&, const measure::Results&);
+void eqSplit (Plot&, const measure::Results&);
 void gain (Plot&, const measure::Results&);
 void thd (Plot&, const measure::Results&);
 void harmonics (Plot&, const measure::Results&, double hz, double inDb);
 void curve (Plot&, const measure::Results&);
 } // namespace plots
 
-// Measure's results as tabs: Response, Gain, THD, Harmonics (pick the frequency and level), Curve, Numbers.
+// Measure's results as tabs: Response, Levels, EQ split, Gain, THD, Harmonics (pick the frequency and level), Curve,
+// Numbers.
 class ResultsView final : public juce::Component
 {
 public:
@@ -31,6 +34,8 @@ public:
 private:
     void showHarmonics();
 
+    static constexpr int numbersTab = 7;
+
     // A tab that lays out its children whenever the tabs resize it.
     struct Tab final : public juce::Component
     {
@@ -40,7 +45,7 @@ private:
 
     std::shared_ptr<const measure::Results> results;
     juce::TabbedComponent tabs { juce::TabbedButtonBar::TabsAtTop };
-    Plot responsePlot, gainPlot, thdPlot, curvePlot, harmonicsPlot;
+    Plot responsePlot, levelsPlot, eqSplitPlot, gainPlot, thdPlot, curvePlot, harmonicsPlot;
     Tab harmonicsTab;
     juce::ComboBox harmonicsHz, harmonicsLevel;
     juce::TextEditor numbers;

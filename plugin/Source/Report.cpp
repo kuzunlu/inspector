@@ -56,6 +56,26 @@ juce::String save (const measure::Results& r, const juce::File& folder)
     for (size_t i = 0; i < r.responseHz.size(); ++i)
         response << number (r.responseHz[i]) << "," << number (r.responseDb[i]) << "\n";
 
+    juce::String byLevel ("hz");
+
+    for (const auto& level : r.levelResponses)
+        byLevel << ",db_at_" << juce::roundToInt (level.levelDb) << "_dbfs";
+
+    byLevel << ",eq_before_db,eq_after_db\n";  // the EQ split: a guess, empty when it can not be told
+
+    for (size_t i = 0; i < r.responseHz.size(); ++i)
+    {
+        byLevel << number (r.responseHz[i]);
+
+        for (const auto& level : r.levelResponses)
+            byLevel << "," << number (level.db[i]);
+
+        if (r.hasEqBeforeClipping())
+            byLevel << "," << number (r.preEqDb[i]) << "," << number (r.postEqDb[i]) << "\n";
+        else
+            byLevel << ",,\n";
+    }
+
     juce::String levels ("hz,in_dbfs,out_dbfs,gain_db,thd_percent,even_odd_db,h2_db,h3_db,h4_db,h5_db,h6_db,h7_db,h8_db,h9_db\n");
 
     for (const auto& sweep : r.levelSweeps)
@@ -79,10 +99,13 @@ juce::String save (const measure::Results& r, const juce::File& folder)
 
     auto ok = folder.getChildFile ("report.txt").replaceWithText (text)
            && folder.getChildFile ("response.csv").replaceWithText (response)
+           && folder.getChildFile ("response by level.csv").replaceWithText (byLevel)
            && folder.getChildFile ("levels.csv").replaceWithText (levels)
            && folder.getChildFile ("curve.csv").replaceWithText (curve);
 
     ok = ok && savePicture (folder.getChildFile ("response.png"), [&r] (Plot& p) { plots::response (p, r); })
+            && savePicture (folder.getChildFile ("response by level.png"), [&r] (Plot& p) { plots::levels (p, r); })
+            && savePicture (folder.getChildFile ("eq split.png"), [&r] (Plot& p) { plots::eqSplit (p, r); })
             && savePicture (folder.getChildFile ("gain.png"), [&r] (Plot& p) { plots::gain (p, r); })
             && savePicture (folder.getChildFile ("thd.png"), [&r] (Plot& p) { plots::thd (p, r); })
             && savePicture (folder.getChildFile ("curve.png"), [&r] (Plot& p) { plots::curve (p, r); });

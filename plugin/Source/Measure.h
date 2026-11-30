@@ -52,6 +52,23 @@ struct Results
     // 1/24 octave points from 20 Hz. The output's linear part only: the harmonics are separated out.
     std::vector<double> responseHz, responseDb;
 
+    // The same sweep at every level of responseLevelsDb, on responseHz.
+    struct LevelResponse
+    {
+        double levelDb = 0.0;
+        std::vector<double> db;
+    };
+
+    std::vector<LevelResponse> levelResponses;
+
+    // Where the EQ sits: how the response's shape changes from the -40 dBFS sweep to the loudest one.
+    double loudCompressionDb = 0.0;  // how much less gain the loudest sweep gets, on average (100 Hz to 5 kHz)
+    double eqChangeDb = 0.0;         // how much the shape changes: biggest minus smallest change, 50 Hz to 3 kHz
+    // A GUESS, best where the loudest sweep clips hard: the EQ before the clipping (0 dB at 1 kHz) and after it.
+    std::vector<double> preEqDb, postEqDb;
+    bool clipsEnoughToSplit() const   { return loudCompressionDb >= 3.0; }
+    bool hasEqBeforeClipping() const  { return clipsEnoughToSplit() && eqChangeDb >= 1.0; }
+
     std::vector<LevelSweep> levelSweeps;       // 100 Hz, 1 kHz, 3 kHz
 
     // Input-to-output curve: 2 periods of a 50 Hz sine at 0 dBFS, lined up by the latency.
@@ -72,4 +89,7 @@ Results run (juce::AudioProcessor& plugin, const Settings& settings, const std::
 // The level sweep's input levels and frequencies.
 std::vector<double> levelSweepDbs();
 inline const std::vector<double> levelSweepHz { 100.0, 1000.0, 3000.0 };
+
+// The response sweep's levels, dBFS peak. -40 is the small-signal one; the last (loudest) one is used for the EQ split.
+inline const std::vector<double> responseLevelsDb { -60.0, -40.0, -20.0, -10.0, 0.0 };
 } // namespace measure

@@ -41,7 +41,8 @@ the project.
   fixed (planned: eq alone, hard clip, eq -> clip -> eq, bias-shift memory, compressor/sag, gate), so a FAIL always
   means Inspector is wrong. Change its numbers only on purpose, together with the checks. Today: mode -> gain ->
   delay. Mode: Gain (nothing), EQ (1st-order high-pass 200 Hz, then +6 dB peak at 1 kHz Q 1), Clip
-  (clip (4 x in) at +-0.5, no oversampling). Gain -24..+24 dB. Latency: a plain delay, 0..4800 samples, taking
+  (clip (4 x in) at +-0.5, no oversampling), EQ clip EQ (that EQ, that clip, then a 2nd-order low-pass at 3 kHz,
+  Q 0.7071). As 0..1 values: 0, 1/3, 2/3, 1. Gain -24..+24 dB. Latency: a plain delay, 0..4800 samples, taking
   effect at prepareToPlay; "Report latency" off hides it (to check the click). reset() clears filters and delay.
   The defaults leave the audio exactly unchanged.
   A VST3 parameter set from the host reaches the plugin with the next processed block, not before prepareToPlay.
@@ -89,7 +90,8 @@ projects. It may be used as a manual "real world" test, never in check.bat (the 
 7. AnalyzerTest + check.bat against Inspector Test FX's modes, including the live curve. (done along the way, step
    by step. The modes still planned, eq -> clip -> eq, bias shift, compressor/sag and gate, come with step 8's
    memory tests and the fit, which need them.)
-8. Later: sweeps at several levels (EQ before against after the clipper), memory tests (steps, bursts,
+8. Part 1 done: sweeps at -60, -40, -20, -10, 0 dBFS (tabs Levels and EQ split, "response by level.csv").
+   The rest, in parts: memory tests (steps, bursts,
    loud-then-soft, gate), intermod, aliasing, noise floor, the Wiener-Hammerstein fit with its error in dB,
    export the fit as a custom-amp preset (to A/B it), release.ps1.
 
@@ -114,6 +116,15 @@ projects. It may be used as a manual "real world" test, never in check.bat (the 
 - **Loop or line:** each falling sample against the rising half read between its two nearest samples. A sharp
   clip corner alone gives up to one sample step (1.3% at 4x, 50 Hz, 48 kHz), so a loop starts at 5%. (Averaging per
   input bin gave 1.5% for a pure clip: the steep slope inside a bin.)
+
+- **EQ before or after the clipping** (splitEq): change = response at 0 dBFS minus at -40 dBFS. When the loud
+  sweep clips hard, the clipper's fundamental is about the same at every frequency (describing function about
+  4/pi x clip level / its input), so the pre-EQ is flattened away: before = -(change - change at 1 kHz), after =
+  small-signal minus before. "Clips enough" = gain drops at least 3 dB (100 Hz to 5 kHz); "EQ before" = the change
+  spreads at least 1 dB from 50 Hz to 3 kHz. Only up to 3 kHz: above that a loud sweep through a plugin without
+  oversampling aliases and ripples the response by about +-0.5 dB (Test FX Clip alone: 3.8 dB spread to 10 kHz,
+  0.58 dB to 3 kHz). Checked on EQ clip EQ: the guess is within 0.27 dB of the true filters from 100 Hz to 3 kHz
+  (worst at 2.5 kHz, aliasing). Where even the loud sweep does not clip (below 30 Hz there), "before" goes flat.
 
 ## Drawing: what was learned
 

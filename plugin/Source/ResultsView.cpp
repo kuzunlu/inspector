@@ -40,12 +40,11 @@ void levelAxis (Plot& p)
 
 namespace plots
 {
-void response (Plot& p, const measure::Results& r)
+// The response axes (log Hz, dB) holding every value in `curves`.
+void responseAxes (Plot& p, const measure::Results& r, const std::vector<const std::vector<double>*>& curves)
 {
-    p.clear();
-    p.title = "Small-signal response (-40 dBFS sweep)";
-    p.yLabel = "dB";
     p.xLabel = "Hz";
+    p.yLabel = "dB";
     p.logX = true;
     p.xMin = 20.0;
     p.xMax = r.responseHz.empty() ? 20000.0 : r.responseHz.back();
@@ -55,26 +54,92 @@ void response (Plot& p, const measure::Results& r)
         if (hz <= p.xMax * 1.001)
             p.xTicks.push_back (hz);
 
-    auto lo = 0.0, hi = 0.0;
+    auto lo = 1e30, hi = -1e30;
 
-    if (! r.responseDb.empty())
-    {
-        lo = *std::min_element (r.responseDb.begin(), r.responseDb.end());
-        hi = *std::max_element (r.responseDb.begin(), r.responseDb.end());
-    }
+    for (const auto* c : curves)
+        for (const auto v : *c)
+        {
+            lo = std::min (lo, v);
+            hi = std::max (hi, v);
+        }
+
+    if (lo > hi)
+        lo = hi = 0.0;
 
     niceRange (lo, hi, 6.0, 24.0);
     p.yMin = std::max (lo, hi - 120.0);
     p.yMax = hi;
     p.yTicks = ticksBetween (p.yMin, p.yMax, p.yMax - p.yMin > 60.0 ? 12.0 : 6.0);
     p.yTickText = dbText;
+}
 
-    Plot::Series s { {}, juce::Colour (0xffff9933), {}, false };
+Plot::Series curveSeries (const juce::String& name, juce::Colour colour, const std::vector<double>& hz,
+                          const std::vector<double>& db)
+{
+    Plot::Series s { name, colour, {}, false };
 
-    for (size_t i = 0; i < r.responseHz.size(); ++i)
-        s.points.push_back ({ r.responseHz[i], r.responseDb[i] });
+    for (size_t i = 0; i < hz.size() && i < db.size(); ++i)
+        s.points.push_back ({ hz[i], db[i] });
 
-    p.series.push_back (std::move (s));
+    return s;
+}
+
+void response (Plot& p, const measure::Results& r)
+{
+    p.clear();
+    p.title = "Small-signal response (-40 dBFS sweep)";
+    responseAxes (p, r, { &r.responseDb });
+    p.series.push_back (curveSeries ({}, juce::Colour (0xffff9933), r.responseHz, r.responseDb));
+}
+
+void levels (Plot& p, const measure::Results& r)
+{
+    p.clear();
+    p.title = "Response at each sweep level";
+    std::vector<const std::vector<double>*> curves;
+
+    for (const auto& level : r.levelResponses)
+        curves.push_back (&level.db);
+
+    responseAxes (p, r, curves);
+
+    // From dark (quiet) to bright orange (loud).
+    for (size_t i = 0; i < r.levelResponses.size(); ++i)
+    {
+        const auto t = r.levelResponses.size() > 1 ? (float) i / (float) (r.levelResponses.size() - 1) : 1.0f;
+        p.series.push_back (curveSeries (dbText (r.levelResponses[i].levelDb), juce::Colour (0xff4da3ff).interpolatedWith (
+                                                                                   juce::Colour (0xffff9933), t),
+                                         r.responseHz, r.levelResponses[i].db));
+    }
+
+    p.note = "gain drops " + juce::String (r.loudCompressionDb, 1) + " dB from -40 to 0 dBFS; shape changes "
+           + juce::String (r.eqChangeDb, 1) + " dB";
+}
+
+void eqSplit (Plot& p, const measure::Results& r)
+{
+    p.clear();
+    p.title = "EQ before and after the clipping (a guess)";
+
+    if (! r.clipsEnoughToSplit())
+    {
+        p.note = "the loudest sweep hardly clips: can not be told";
+        responseAxes (p, r, {});
+        return;
+    }
+
+    if (! r.hasEqBeforeClipping())
+    {
+        p.note = "the shape stays when it clips: any EQ is after the clipping";
+        responseAxes (p, r, { &r.responseDb });
+        p.series.push_back (curveSeries ("after", juce::Colour (0xffff9933), r.responseHz, r.responseDb));
+        return;
+    }
+
+    responseAxes (p, r, { &r.preEqDb, &r.postEqDb });
+    p.series.push_back (curveSeries ("before", juce::Colour (0xff4da3ff), r.responseHz, r.preEqDb));
+    p.series.push_back (curveSeries ("after", juce::Colour (0xffff9933), r.responseHz, r.postEqDb));
+    p.note = "best where the loudest sweep clips hard";
 }
 
 void gain (Plot& p, const measure::Results& r)
@@ -245,12 +310,14 @@ ResultsView::ResultsView()
 
     const auto tabColour = juce::Colour (0xff2d2d2d);
     tabs.addTab ("Response", tabColour, &responsePlot, false);
+    tabs.addTab ("Levels", tabColour, &levelsPlot, false);
+    tabs.addTab ("EQ split", tabColour, &eqSplitPlot, false);
     tabs.addTab ("Gain", tabColour, &gainPlot, false);
     tabs.addTab ("THD", tabColour, &thdPlot, false);
     tabs.addTab ("Harmonics", tabColour, &harmonicsTab, false);
     tabs.addTab ("Curve", tabColour, &curvePlot, false);
     tabs.addTab ("Numbers", tabColour, &numbers, false);
-    tabs.setCurrentTabIndex (5);
+    tabs.setCurrentTabIndex (numbersTab);
     addAndMakeVisible (tabs);
 }
 
@@ -275,11 +342,13 @@ void ResultsView::setResults (std::shared_ptr<const measure::Results> newResults
 
     if (results->error.isNotEmpty() || results->cancelled)
     {
-        tabs.setCurrentTabIndex (5);
+        tabs.setCurrentTabIndex (numbersTab);
         return;
     }
 
     plots::response (responsePlot, *results);
+    plots::levels (levelsPlot, *results);
+    plots::eqSplit (eqSplitPlot, *results);
     plots::gain (gainPlot, *results);
     plots::thd (thdPlot, *results);
     plots::curve (curvePlot, *results);
@@ -297,7 +366,7 @@ void ResultsView::setResults (std::shared_ptr<const measure::Results> newResults
     harmonicsLevel.setSelectedId (1000, juce::dontSendNotification);  // 0 dBFS
     showHarmonics();
 
-    if (tabs.getCurrentTabIndex() == 5)
+    if (tabs.getCurrentTabIndex() == numbersTab)
         tabs.setCurrentTabIndex (0);
 
     repaint();

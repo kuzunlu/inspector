@@ -171,12 +171,14 @@ void measureLatency (Player& player, const Settings& s, int reported, Results& r
 // its low end turned down 6 dB per octave) gives the impulse response. The linear part comes at the latency; each
 // harmonic's part comes earlier (H2 by L ln 2 seconds, H3 by L ln 3...), so a window after the linear peak leaves
 // them out. The input x convolved with the same f is the reference: response = output part / input part.
-void measureResponse (Player& player, const Settings& s, int latency, Results& r)
+// The sweep's peak level is levelDb. Returns the response in dB at r.responseHz (which it fills).
+std::vector<double> measureResponse (Player& player, const Settings& s, int latency, double levelDb, Results& r)
 {
     const auto rate = s.sampleRate;
     // From 10 Hz, though the results start at 20 Hz: the pulse rings slowly at the band's low end, and a window can
     // not hold all of it, so the low end must be well below the lowest result.
-    const auto f1 = 10.0, f2 = std::min (20000.0, 0.45 * rate), seconds = sweepSeconds, amplitude = 0.01;
+    const auto f1 = 10.0, f2 = std::min (20000.0, 0.45 * rate), seconds = sweepSeconds;
+    const auto amplitude = juce::Decibels::decibelsToGain (levelDb);
     const auto L = seconds / std::log (f2 / f1);
     const auto n = (size_t) std::lround (seconds * rate);
     const auto fade = (size_t) std::lround (0.01 * rate);
@@ -234,7 +236,7 @@ void measureResponse (Player& player, const Settings& s, int latency, Results& r
     const auto binHz = rate / (double) length;
 
     r.responseHz.clear();
-    r.responseDb.clear();
+    std::vector<double> db;
 
     for (auto hz = 20.0; hz <= f2 * 1.0001; hz *= std::pow (2.0, 1.0 / 24.0))
     {
@@ -246,7 +248,92 @@ void measureResponse (Player& player, const Settings& s, int latency, Results& r
         { return 20.0 * std::log10 (std::abs (spectrumOut[bin]) / std::max (std::abs (spectrumIn[bin]), 1e-30) + 1e-30); };
 
         r.responseHz.push_back (hz);
-        r.responseDb.push_back ((1.0 - fraction) * dbAt (k) + fraction * dbAt (std::min (k + 1, spectrumIn.size() - 1)));
+        db.push_back ((1.0 - fraction) * dbAt (k) + fraction * dbAt (std::min (k + 1, spectrumIn.size() - 1)));
+    }
+
+    return db;
+}
+
+// The mean (or the biggest minus the smallest) of values between two frequencies.
+double meanBetween (const std::vector<double>& hz, const std::vector<double>& values, double from, double to)
+{
+    double sum = 0.0;
+    int count = 0;
+
+    for (size_t i = 0; i < hz.size(); ++i)
+        if (hz[i] >= from && hz[i] <= to)
+        {
+            sum += values[i];
+            ++count;
+        }
+
+    return count > 0 ? sum / count : 0.0;
+}
+
+double spreadBetween (const std::vector<double>& hz, const std::vector<double>& values, double from, double to)
+{
+    auto lo = 1e30, hi = -1e30;
+
+    for (size_t i = 0; i < hz.size(); ++i)
+        if (hz[i] >= from && hz[i] <= to)
+        {
+            lo = std::min (lo, values[i]);
+            hi = std::max (hi, values[i]);
+        }
+
+    return hi >= lo ? hi - lo : 0.0;
+}
+
+double valueAt (const std::vector<double>& hz, const std::vector<double>& values, double at)
+{
+    size_t best = 0;
+
+    for (size_t i = 0; i < hz.size(); ++i)
+        if (std::abs (std::log (hz[i] / at)) < std::abs (std::log (hz[best] / at)))
+            best = i;
+
+    return values.empty() ? 0.0 : values[best];
+}
+
+// Where the EQ sits, from how the response's shape changes between the small and the loudest sweep.
+// When the loudest sweep clips hard, the clipper's output is about the same size at every frequency: what the EQ
+// before it did is flattened away, and what is after it stays. So the part of the shape that goes away is the pre-EQ.
+void splitEq (Results& r)
+{
+    const std::vector<double>* small = nullptr;
+    const std::vector<double>* loud = nullptr;
+
+    for (const auto& level : r.levelResponses)
+    {
+        if (level.levelDb == -40.0)
+            small = &level.db;
+
+        if (level.levelDb == responseLevelsDb.back())
+            loud = &level.db;
+    }
+
+    if (small == nullptr || loud == nullptr)
+        return;
+
+    std::vector<double> change (small->size());
+
+    for (size_t i = 0; i < change.size(); ++i)
+        change[i] = (*loud)[i] - (*small)[i];
+
+    r.loudCompressionDb = -meanBetween (r.responseHz, change, 100.0, 5000.0);
+    // Only up to 3 kHz: above that, a loud sweep through a plugin without oversampling makes aliasing (harmonics
+    // above half the sample rate fold back down), which ripples the measured response by about +-0.5 dB.
+    r.eqChangeDb = spreadBetween (r.responseHz, change, 50.0, 3000.0);
+
+    // The pre-EQ is normalised to 0 dB at 1 kHz (only its shape can be known); the post-EQ gets the rest.
+    const auto at1k = valueAt (r.responseHz, change, 1000.0);
+    r.preEqDb.resize (change.size());
+    r.postEqDb.resize (change.size());
+
+    for (size_t i = 0; i < change.size(); ++i)
+    {
+        r.preEqDb[i] = -(change[i] - at1k);
+        r.postEqDb[i] = (*small)[i] - r.preEqDb[i];
     }
 }
 
@@ -391,9 +478,10 @@ Results run (juce::AudioProcessor& plugin, const Settings& settings, const std::
 
     const auto reported = plugin.getLatencySamples();
 
-    // Seconds of audio in all: the click, the sweep, the level sweeps, the curve.
+    // Seconds of audio in all: the click, the sweeps, the level sweeps, the curve.
     const auto latencySeconds = reported / settings.sampleRate;
-    const auto total = (1.0 + latencySeconds) + (leadSeconds + sweepSeconds + 1.0 + latencySeconds)
+    const auto total = (1.0 + latencySeconds)
+                     + (double) responseLevelsDb.size() * (leadSeconds + sweepSeconds + 1.0 + latencySeconds)
                      + (double) (levelSweepHz.size() * levelSweepDbs().size()) * (leadSeconds + 0.4)
                      + (leadSeconds + 0.5 + latencySeconds);
     Player player (plugin, settings, progress, total);
@@ -401,7 +489,15 @@ Results run (juce::AudioProcessor& plugin, const Settings& settings, const std::
     try
     {
         measureLatency (player, settings, reported, r);
-        measureResponse (player, settings, r.measuredLatency, r);
+        for (const auto levelDb : responseLevelsDb)
+        {
+            r.levelResponses.push_back ({ levelDb, measureResponse (player, settings, r.measuredLatency, levelDb, r) });
+
+            if (levelDb == -40.0)
+                r.responseDb = r.levelResponses.back().db;
+        }
+
+        splitEq (r);
 
         for (const auto hz : levelSweepHz)
             r.levelSweeps.push_back (measureLevels (player, settings, hz));
@@ -435,16 +531,41 @@ juce::String Results::summary() const
     else if (measuredLatency != reportedLatency)
         s << "  (they differ!)";
 
-    s << "\n\nSmall-signal response (-40 dBFS sweep), dB:\n";
+    s << "\n\nResponse (sweep), dB, at each sweep level (-40 dBFS = the small-signal one):\n       Hz";
+
+    for (const auto& level : levelResponses)
+        s << juce::String (dbText (level.levelDb, 0) + " dBFS").paddedLeft (' ', 11);
+
+    s << "\n";
 
     for (const auto hz : { 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0, 15000.0 })
     {
-        const auto it = std::min_element (responseHz.begin(), responseHz.end(),
-                                          [hz] (double a, double b) { return std::abs (a - hz) < std::abs (b - hz); });
+        s << "  " << juce::String ((int) std::round (hz)).paddedLeft (' ', 7);
 
-        if (it != responseHz.end())
-            s << "  " << juce::String ((int) std::round (*it)).paddedLeft (' ', 5) << " Hz  "
-              << dbText (responseDb[(size_t) std::distance (responseHz.begin(), it)], 2) << "\n";
+        for (const auto& level : levelResponses)
+            s << dbText (valueAt (responseHz, level.db, hz), 2).paddedLeft (' ', 11);
+
+        s << "\n";
+    }
+
+    s << "\nWhere is the EQ? From -40 to " << dbText (responseLevelsDb.back(), 0) << " dBFS the gain drops by "
+      << juce::String (loudCompressionDb, 1) << " dB on average, and the shape changes by " << juce::String (eqChangeDb, 1)
+      << " dB (50 Hz to 3 kHz; above that, aliasing can ripple a loud sweep).\n";
+
+    if (! clipsEnoughToSplit())
+        s << "  The loudest sweep hardly clips (less than 3 dB), so it can not be told.\n";
+    else if (! hasEqBeforeClipping())
+        s << "  The shape stays when it clips: any EQ is AFTER the clipping.\n";
+    else
+    {
+        s << "  The shape changes when it clips: there is EQ BEFORE the clipping.\n"
+          << "  A guess (best where the loudest sweep clips hard), dB:\n"
+          << "       Hz   before (0 at 1 kHz)   after\n";
+
+        for (const auto hz : { 50.0, 100.0, 200.0, 500.0, 1000.0, 2000.0, 5000.0, 10000.0 })
+            s << "  " << juce::String ((int) std::round (hz)).paddedLeft (' ', 7)
+              << dbText (valueAt (responseHz, preEqDb, hz), 2).paddedLeft (' ', 16)
+              << dbText (valueAt (responseHz, postEqDb, hz), 2).paddedLeft (' ', 12) << "\n";
     }
 
     for (const auto& sweep : levelSweeps)
