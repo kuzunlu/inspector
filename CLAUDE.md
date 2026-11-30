@@ -19,7 +19,12 @@ build.bat --target AnalyzerTest                             # only one target (a
 build\AnalyzerTest_artefacts\Release\AnalyzerTest.exe .     # the checks
 check.bat                                                   # EVERY check: build, then AnalyzerTest
 build\AnalyzerTest_artefacts\Release\AnalyzerTest.exe . --pictures <folder>   # PNGs of Inspector's window (off screen)
+powershell -ExecutionPolicy Bypass -File release.ps1 -Version 0.2.0   # a release (asks; -Yes only when the user said so)
 ```
+
+Releases: `release.ps1` tags here, runs check.bat, builds `installer\Inspector.iss` (Inno Setup; never change its AppId)
+and two zips into build\release, then pushes the tag and makes the GitHub release with gh. Inspector Test FX is never
+in a release. The plugin shows the version git describe finds, so it must be built after tagging (the script does).
 
 `--pictures` draws Inspector's window without running the app: Test FX (EQ clip EQ) with the generator's 220 Hz
 sine, the Live panel, then the Measure panel with each results tab. The loaded plugin's own window is a native
