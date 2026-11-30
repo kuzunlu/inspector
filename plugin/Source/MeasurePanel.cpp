@@ -29,6 +29,7 @@ MeasurePanel::MeasurePanel (InspectorProcessor& p)
     saveButton.setEnabled (false);
     showButton.setEnabled (false);
     progressLabel.setJustificationType (juce::Justification::topLeft);
+    progressLabel.setMinimumHorizontalScale (1.0f);  // wrap long text to more lines instead of squeezing it
 
     resultsView.setText ("Measure plays test signals through the plugin (offline, not in real time) and shows what "
                          "comes out. Set the plugin's knobs first. Live audio is silent while it measures.\n\n"
@@ -38,6 +39,10 @@ MeasurePanel::MeasurePanel (InspectorProcessor& p)
     for (auto* c : std::initializer_list<juce::Component*> { &rateLabel, &rateBox, &blockLabel, &blockBox, &startButton,
                                                               &progressLabel, &saveButton, &showButton, &resultsView })
         addAndMakeVisible (c);
+
+    addChildComponent (progressBar);  // only while measuring
+
+    timerCallback();  // show results that are already there (the window was closed and opened again)
 }
 
 void MeasurePanel::paint (juce::Graphics& g)
@@ -60,6 +65,8 @@ void MeasurePanel::resized()
     left.removeFromTop (12);
     startButton.setBounds (left.removeFromTop (30));
     left.removeFromTop (6);
+    progressBar.setBounds (left.removeFromTop (20));
+    left.removeFromTop (4);
     progressLabel.setBounds (left.removeFromTop (70));
     showButton.setBounds (left.removeFromBottom (28));
     left.removeFromBottom (6);
@@ -110,9 +117,11 @@ void MeasurePanel::timerCallback()
     rateBox.setEnabled (! busy);
     blockBox.setEnabled (! busy);
 
+    progress = processor.getMeasureProgress();
+    progressBar.setVisible (busy);
+
     if (busy)
-        progressLabel.setText ("Measuring " + juce::String (juce::roundToInt (100.0 * processor.getMeasureProgress())) + "%",
-                               juce::dontSendNotification);
+        progressLabel.setText ("Measuring... live audio is silent until it is done.", juce::dontSendNotification);
 
     const auto results = processor.getResults();
 
@@ -121,6 +130,9 @@ void MeasurePanel::timerCallback()
         shownResults = results;
         resultsView.setResults (results);
         saveButton.setEnabled (results->error.isEmpty() && ! results->cancelled);
-        progressLabel.setText (results->cancelled ? "Cancelled" : "Done", juce::dontSendNotification);
+        progressLabel.setText (results->cancelled ? juce::String ("Cancelled")
+                                                  : "Done: " + results->pluginName + " at "
+                                                        + juce::String (results->settings.sampleRate / 1000.0, 1) + " kHz",
+                               juce::dontSendNotification);
     }
 }

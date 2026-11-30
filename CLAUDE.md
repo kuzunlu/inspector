@@ -18,7 +18,12 @@ build.bat                                                   # Inspector (VST3 + 
 build.bat --target AnalyzerTest                             # only one target (and what it needs)
 build\AnalyzerTest_artefacts\Release\AnalyzerTest.exe .     # the checks
 check.bat                                                   # EVERY check: build, then AnalyzerTest
+build\AnalyzerTest_artefacts\Release\AnalyzerTest.exe . --pictures <folder>   # PNGs of Inspector's window (off screen)
 ```
+
+`--pictures` draws Inspector's window without running the app: Test FX (EQ clip EQ) with the generator's 220 Hz
+sine, the Live panel, then the Measure panel with each results tab. The loaded plugin's own window is a native
+window: it can not be drawn off screen, so that area stays empty in the pictures (in the app the plugin shows there).
 
 Clone with `git submodule update --init` to get JUCE.
 From Git Bash, call the .bat files with their full path (`cmd //c "C:\\inspector\\build.bat"`): `build.bat` alone is
@@ -96,7 +101,11 @@ projects. It may be used as a manual "real world" test, never in check.bat (the 
    memory tests and the fit, which need them.)
 8. Part 1 done: sweeps at -60, -40, -20, -10, 0 dBFS (tabs Levels and EQ split, "response by level.csv").
    Part 2 done: memory (tab Memory: Steps with attack and release, After loud, Gate; steps/after loud/gate CSVs).
-   The rest, in parts: intermod, aliasing, noise floor, the Wiener-Hammerstein fit with its error in dB,
+   Part 3 done: intermod (1 + 1.2 kHz), aliasing (5 kHz at 0 dBFS), noise floor, H2/H3 by input frequency from the
+   sweeps (tabs H2/H3 and Spectra). Test FX got a Noise knob (white noise of a known RMS, seed reset in reset()).
+   The rest, in this order (the user's call, 2026-11-30: analyse and visualise first, MODELLING LAST): pictures of
+   the app and a better UI (the user asked); the user tries the app on a real plugin; then last, the
+   Wiener-Hammerstein fit with its error in dB,
    export the fit as a custom-amp preset (to A/B it), release.ps1.
 
 ## Measuring: what was learned (keep these rules)
@@ -127,8 +136,16 @@ projects. It may be used as a manual "real world" test, never in check.bat (the 
   small-signal minus before. "Clips enough" = gain drops at least 3 dB (100 Hz to 5 kHz); "EQ before" = the change
   spreads at least 1 dB from 50 Hz to 3 kHz. Only up to 3 kHz: above that a loud sweep through a plugin without
   oversampling aliases and ripples the response by about +-0.5 dB (Test FX Clip alone: 3.8 dB spread to 10 kHz,
-  0.58 dB to 3 kHz). Checked on EQ clip EQ: the guess is within 0.27 dB of the true filters from 100 Hz to 3 kHz
-  (worst at 2.5 kHz, aliasing). Where even the loud sweep does not clip (below 30 Hz there), "before" goes flat.
+  0.58 dB to 3 kHz). Checked on EQ clip EQ: the guess is within 0.10 dB of the true filters from 100 Hz to 3 kHz
+  (0.27 dB before the band average below). Where even the loud sweep does not clip (below 30 Hz there), "before"
+  goes flat.
+- **Points and precision (the user asked for less jagged graphs, 2026-11-30).** Responses (and H2/H3 by
+  frequency): a point every 1/48 octave, each the energy of all FFT bins in its own band, out against in
+  (bandGain); where a band holds fewer than 2 bins (low end) it reads between the two nearest. Level sweeps: 1 dB
+  steps (67 levels; the 1 dB compression point came out -16.05 for the exact -16.05). Gate: the 2 dB scan, then
+  the gap halved 7 times (threshold -56.992 for the exact -56.990). Spectra, steps, after loud and curve were
+  already dense. H2 of a symmetric clip stays rough: it is leaked aliasing, i.e. noise, not too few points.
+  Cost: the check program went from 22 to 53 s.
 
 - **Memory times.** The gain over time is the 1 kHz part of 2 ms windows (2 periods: harmonics cancel), every
   0.5 ms. "At once" is the window 5 ms after a change: a plain EQ rings for a moment when a tone suddenly changes
@@ -138,6 +155,13 @@ projects. It may be used as a manual "real world" test, never in check.bat (the 
   than about 3 ms count as "at once".
 - **juce::Decibels::decibelsToGain gives exactly 0 at -100 dB and below** (its default "minus infinity"). Measure
   uses its own gainFor (pow 10). The gate test fed pure silence at -100 dBFS before that, and 0 / 0 read as 0 dB.
+
+- **Floors of part 3's measures.** "Not harmonics" (aliasing) can not go below about -88 dB: the Blackman-Harris
+  side lobes (-92 dB each) added up over thousands of bins (a plain EQ reads -88.4). H2/H3 from the sweep: a plugin
+  that aliases leaks into the harmonic windows, more at high input frequencies (Test FX's hard clip: H2 that is not
+  there reads -57 dB at 1 kHz, about -30 dB at 5 kHz). H3 there matches the steady sine within 0.1 dB (-9.74 / -9.64).
+- Two tones 1 + 1.2 kHz repeat every 200 Hz, so at 48 kHz every product and alias lands on a 200 Hz grid and the
+  exact DFT of 240 samples is the expected answer (IMD 51.01% both). 5 kHz at 48 kHz repeats every 48 samples.
 
 ## Drawing: what was learned
 

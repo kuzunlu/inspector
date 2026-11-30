@@ -26,6 +26,8 @@ private:
     juce::ComboBox rateBox, blockBox;
     juce::Label rateLabel { {}, "Sample rate" }, blockLabel { {}, "Block size" }, progressLabel;
     juce::TextButton startButton { "Measure" }, saveButton { "Save report" }, showButton { "Show report" };
+    double progress = 0.0;
+    juce::ProgressBar progressBar { progress };
     ResultsView resultsView;
     std::shared_ptr<const measure::Results> shownResults;
     juce::File lastReport;

@@ -2,7 +2,8 @@
 // what Inspector must find. The audio goes: mode -> gain -> delay (reported as latency, unless switched off).
 // Modes: Gain (nothing more), EQ (1st-order high-pass at 200 Hz, then a +6 dB peak at 1 kHz, Q 1),
 // Clip (clip (4 x input) at +-0.5, no oversampling), EQ clip EQ (that EQ, then that clip, then a 2nd-order low-pass
-// at 3 kHz, Q 0.7071). The defaults leave the audio exactly unchanged.
+// at 3 kHz, Q 0.7071). Noise adds white noise of a known RMS at the end. The defaults leave the audio exactly
+// unchanged.
 // Modes with memory, all from the power over the last 1 ms (one period of 1 kHz: no ripple for the checks' tones):
 //   Compressor: threshold -23 dB RMS, ratio 4; the gain reduction (dB) moves with 10 ms when it grows (attack) and
 //               200 ms when it shrinks (release).
@@ -70,6 +71,9 @@ public:
                                                              0));
         addParameter (reportLatency = new juce::AudioParameterBool (juce::ParameterID { "report_latency", 1 },
                                                                     "Report latency", true));
+        addParameter (noiseDb = new juce::AudioParameterFloat (juce::ParameterID { "noise_db", 1 }, "Noise",
+                                                               juce::NormalisableRange<float> (-140.0f, -40.0f), -140.0f,
+                                                               juce::AudioParameterFloatAttributes().withLabel ("dB RMS (-140 = off)")));
     }
 
     // The latency changes only here, like in many real plugins (a DAW calls this again after a change).
@@ -122,6 +126,7 @@ public:
             p.reset();
 
         memory = { 0.0, 0.0 };
+        random.setSeed (1);
     }
 
     void releaseResources() override {}
@@ -175,6 +180,16 @@ public:
         }
 
         buffer.applyGain (juce::Decibels::decibelsToGain (gainDb->get()));
+
+        // White noise of this RMS (even between -a and a has RMS a / sqrt 3), the same every time after reset().
+        if (noiseDb->get() > -139.9f)
+        {
+            const auto a = std::pow (10.0, noiseDb->get() / 20.0) * std::sqrt (3.0);
+
+            for (int i = 0; i < n; ++i)
+                for (int ch = 0; ch < channels; ++ch)
+                    buffer.setSample (ch, i, buffer.getSample (ch, i) + (float) (a * (2.0 * random.nextDouble() - 1.0)));
+        }
 
         if (delaySamples == 0)
             return;
@@ -274,6 +289,8 @@ private:
     juce::AudioParameterInt* latency = nullptr;
     juce::AudioParameterChoice* mode = nullptr;
     juce::AudioParameterBool* reportLatency = nullptr;
+    juce::AudioParameterFloat* noiseDb = nullptr;
+    juce::Random random;
 
     int delaySamples = 0;
     juce::AudioBuffer<float> delayLine;

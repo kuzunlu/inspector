@@ -277,6 +277,94 @@ const measure::LevelSweep* findSweep (const measure::Results& r, double hz)
 }
 } // namespace
 
+// Closes Inspector's window the way a host must: tell the processor first, then delete it. (Its "active editor" is
+// a plain pointer: without this, the next createEditorAndMakeActive gives nothing. JUCE's VST3 host window does it
+// for a loaded plugin's window by itself.)
+void closeWindow (juce::AudioProcessor& processor, std::unique_ptr<juce::AudioProcessorEditor>& editor)
+{
+    if (editor != nullptr)
+        processor.editorBeingDeleted (editor.get());
+
+    editor.reset();
+}
+
+// The first child (at any depth) of this type.
+template <typename Type>
+Type* findChild (juce::Component& parent)
+{
+    for (auto* child : parent.getChildren())
+    {
+
+        if (auto* found = dynamic_cast<Type*> (child))
+            return found;
+
+        if (auto* found = findChild<Type> (*child))
+            return found;
+    }
+
+    return nullptr;
+}
+
+void savePicture (juce::Component& c, const juce::File& file)
+{
+    // The loaded plugin's own window is a native window: it can not be drawn off screen (it crashed), so it is hidden.
+    if (auto* editor = dynamic_cast<InspectorEditor*> (&c))
+        if (auto* pluginEditor = editor->getPluginEditor())
+            pluginEditor->setVisible (false);
+
+    const auto image = c.createComponentSnapshot (c.getLocalBounds(), false, 1.0f);
+    file.deleteFile();
+    juce::FileOutputStream stream (file);
+    juce::PNGImageFormat().writeImageToStream (image, stream);
+    std::cout << "  " << file.getFullPathName() << std::endl;
+}
+
+// AnalyzerTest <repo> --pictures <folder>: Inspector's window, drawn off screen, with Test FX (EQ clip EQ) and the
+// generator's 220 Hz sine: the Live panel, then the Measure panel with each results tab.
+int makePictures (const juce::File& testFxFile, const juce::File& folder)
+{
+    folder.createDirectory();
+    InspectorProcessor inspector;
+
+    if (inspector.loadPlugin (testFxFile).isNotEmpty())
+        return 1;
+
+    setMode (*inspector.getPlugin(), "EQ clip EQ");
+    inspector.generator.hz = 220.0;
+    inspector.generator.levelDb = -12.0;
+    inspector.generator.kind = SignalGenerator::Kind::sine;
+    play (inspector, block, false);
+
+    {
+        inspector.panel = InspectorProcessor::Panel::live;
+        std::unique_ptr<juce::AudioProcessorEditor> editor (inspector.createEditorAndMakeActive());
+
+        if (auto* live = findChild<LiveView> (*editor))
+            live->update();
+
+        savePicture (*editor, folder.getChildFile ("1 live.png"));
+        closeWindow (inspector, editor);
+    }
+
+    inspector.releaseResources();
+    inspector.measureNow ({}, nullptr);
+    inspector.panel = InspectorProcessor::Panel::measure;
+    std::unique_ptr<juce::AudioProcessorEditor> editor (inspector.createEditorAndMakeActive());
+
+    if (auto* tabs = findChild<juce::TabbedComponent> (*editor))
+    {
+        for (int i = 0; i < tabs->getNumTabs(); ++i)
+        {
+            tabs->setCurrentTabIndex (i);
+            savePicture (*editor, folder.getChildFile (juce::String (i + 2) + " measure "
+                                                       + tabs->getTabNames()[i].replace ("/", " ") + ".png"));
+        }
+    }
+
+    closeWindow (inspector, editor);
+    return 0;
+}
+
 int main (int argc, char* argv[])
 {
     juce::ScopedJuceInitialiser_GUI gui;
@@ -289,6 +377,9 @@ int main (int argc, char* argv[])
 
     const juce::File repo (juce::File::getCurrentWorkingDirectory().getChildFile (argv[1]));
     const auto testFxFile = repo.getChildFile ("build/InspectorTestFx_artefacts/Release/VST3/Inspector Test FX.vst3");
+
+    if (argc >= 4 && juce::String (argv[2]) == "--pictures")
+        return makePictures (testFxFile, juce::File::getCurrentWorkingDirectory().getChildFile (argv[3]));
 
     {
         std::cout << "Inspector Test FX, loaded directly\n";
@@ -372,7 +463,7 @@ int main (int argc, char* argv[])
             check (inspectorEditor != nullptr && inspectorEditor->getPluginEditor() != nullptr,
                    "loaded again while the window is open: the window shows it");
 
-            editor.reset();
+            closeWindow (inspector, editor);
         }
     }
 
@@ -823,9 +914,9 @@ int main (int argc, char* argv[])
 
                 check (std::abs (sweep->smallSignalGainDb - 12.0412) < 0.001,
                        "small-signal gain " + gainText (sweep->smallSignalGainDb) + " (expected +12.041 dB = 4x)");
-                check (sweep->compressionInDb && std::abs (*sweep->compressionInDb - low) < 0.3,
+                check (sweep->compressionInDb && std::abs (*sweep->compressionInDb - low) < 0.1,
                        "1 dB compression at " + (sweep->compressionInDb ? juce::String (*sweep->compressionInDb, 2) : juce::String ("none"))
-                           + " dBFS in (exact " + juce::String (low, 2) + "; the sweep has 2 dB steps)");
+                           + " dBFS in (exact " + juce::String (low, 2) + "; the sweep has 1 dB steps)");
 
                 const auto dbs = measure::levelSweepDbs();
                 const auto& top = sweep->points[(size_t) std::distance (dbs.begin(), std::find (dbs.begin(), dbs.end(), 0.0))];
@@ -885,16 +976,22 @@ int main (int argc, char* argv[])
                     }
                 }
 
+                // Its 3 kHz low-pass spreads the click: the peak comes 3 samples late, the start does not.
+                check (split.measuredLatency == 0 && split.reportedLatency == 0,
+                       "latency: " + juce::String (split.measuredLatency) + " samples measured, " + juce::String (split.reportedLatency)
+                           + " reported (expected 0 and 0: the filters move the click's peak, not its start)");
+
                 check (split.hasEqBeforeClipping(),
                        "gain drops " + juce::String (split.loudCompressionDb, 1) + " dB, shape changes "
                            + juce::String (split.eqChangeDb, 1) + " dB: \"there is EQ before the clipping\"");
 
-                // The guess is off where the clipping is not hard enough (the describing function is not yet 4 / pi r):
-                // about 0.1 dB here; and by aliasing, which grows toward 3 kHz: 0.27 dB at 2.5 kHz.
-                check (worstBefore < 0.5 && worstAfter < 0.5,
+                // The guess is off where the clipping is not hard enough (the describing function is not yet 4 / pi r)
+                // and by aliasing. With each point the energy of its own 1/48 octave: at most 0.10 dB here (it was
+                // 0.27 dB at 2.5 kHz reading only the nearest bins).
+                check (worstBefore < 0.2 && worstAfter < 0.2,
                        "the guess from 100 Hz to 3 kHz: before off by at most " + juce::String (worstBefore, 2) + " dB (at "
                            + juce::String (beforeAt, 0) + " Hz), after by " + juce::String (worstAfter, 2) + " dB (at "
-                           + juce::String (afterAt, 0) + " Hz) (expected below 0.5); at 200 Hz before "
+                           + juce::String (afterAt, 0) + " Hz) (expected below 0.2); at 200 Hz before "
                            + juce::String (valueNear (split.responseHz, split.preEqDb, 200.0), 2) + " dB (true "
                            + juce::String (testFxEqDb (200.0, rate) - testFxEqDb (1000.0, rate), 2) + ")");
             }
@@ -906,6 +1003,106 @@ int main (int argc, char* argv[])
                        juce::String (m == &clip ? "Clip" : "EQ") + ": the step changes the gain at once ("
                            + juce::String (m->stepUpInstantDb, 2) + " dB) and it stays (" + juce::String (m->stepUpSettledDb, 2)
                            + " dB): no attack, release, change after loud, or gate");
+
+            std::cout << "Measure: intermodulation, aliasing, noise, harmonics by frequency\n";
+            {
+                // One whole period of Test FX's clip on a sampled signal, as amplitudes at multiples of `gridHz`
+                // (exact DFT; aliasing included).
+                const auto exactLines = [] (const std::function<double (int)>& signal, int period)
+                {
+                    std::vector<double> lines ((size_t) period / 2 + 1);
+
+                    for (size_t k = 0; k < lines.size(); ++k)
+                    {
+                        std::complex<double> sum;
+
+                        for (int i = 0; i < period; ++i)
+                            sum += (double) juce::jlimit (-0.5f, 0.5f, 4.0f * (float) signal (i))
+                                 * std::polar (1.0, -juce::MathConstants<double>::twoPi * (double) k * i / period);
+
+                        lines[k] = 2.0 * std::abs (sum) / period;
+                    }
+
+                    return lines;
+                };
+
+                // Intermodulation at 0 dBFS: 1 kHz + 1.2 kHz repeat every 240 samples (200 Hz).
+                const auto f1 = measure::intermodHz1, f2 = measure::intermodHz2;
+                const auto twoTones = exactLines ([=] (int i)
+                {
+                    return (float) (0.5 * (std::sin (juce::MathConstants<double>::twoPi * f1 * i / rate)
+                                           + std::sin (juce::MathConstants<double>::twoPi * f2 * i / rate)));
+                }, 240);
+                const auto line = [&twoTones] (double hz) { return twoTones[(size_t) juce::roundToInt (hz / 200.0)]; };
+                double products = 0.0;
+                std::vector<int> done;
+
+                for (int m = -5; m <= 5; ++m)
+                    for (int k = -5; k <= 5; ++k)
+                    {
+                        const auto hz = m * f1 + k * f2;
+
+                        if (m != 0 && k != 0 && std::abs (m) + std::abs (k) <= 5 && hz >= 20.0 && hz <= 20000.0
+                            && std::find (done.begin(), done.end(), juce::roundToInt (hz)) == done.end())
+                        {
+                            done.push_back (juce::roundToInt (hz));
+                            products += line (hz) * line (hz);
+                        }
+                    }
+
+                const auto exactImd = 100.0 * std::sqrt (products / (line (f1) * line (f1) + line (f2) * line (f2)));
+                const auto exactLow = 20.0 * std::log10 (line (2.0 * f1 - f2) / (0.5 * (line (f1) + line (f2))));
+                const auto& im = clip.intermod.back();
+                check (im.levelDb == 0.0 && std::abs (im.imdPercent - exactImd) < 0.01 * exactImd && std::abs (im.lowDb - exactLow) < 0.05,
+                       "Clip, two tones at 0 dBFS: IMD " + juce::String (im.imdPercent, 2) + "%, 800 Hz (2f1-f2) "
+                           + juce::String (im.lowDb, 2) + " dB (exact DFT: " + juce::String (exactImd, 2) + "% and "
+                           + juce::String (exactLow, 2) + " dB)");
+
+                // Aliasing: 5 kHz at 48 kHz repeats every 48 samples (5 cycles): lines every 1 kHz.
+                const auto loud = exactLines ([] (int i)
+                { return (float) std::sin (juce::MathConstants<double>::twoPi * measure::aliasingHz * i / rate); }, 48);
+                double aliases = 0.0;
+                int strongest = 1;
+
+                for (int k = 1; k <= 20; ++k)
+                    if (k % 5 != 0)
+                    {
+                        aliases += loud[(size_t) k] * loud[(size_t) k];
+
+                        if (strongest % 5 == 0 || loud[(size_t) k] > loud[(size_t) strongest])
+                            strongest = k;
+                    }
+
+                const auto exactAliasing = 10.0 * std::log10 (aliases / (loud[5] * loud[5]));
+                check (std::abs (clip.aliasingDb - exactAliasing) < 0.1 && juce::roundToInt (clip.aliasingPeakHz / 1000.0) == strongest,
+                       "Clip, 5 kHz at 0 dBFS: not harmonics " + juce::String (clip.aliasingDb, 2) + " dB, the strongest at "
+                           + juce::String (juce::roundToInt (clip.aliasingPeakHz)) + " Hz (exact DFT: "
+                           + juce::String (exactAliasing, 2) + " dB, at " + juce::String (strongest * 1000) + " Hz)");
+
+                // Harmonics by frequency from the 0 dBFS sweep, against the level sweep's exact H3 at 1 kHz.
+                const auto& h = clip.harmonicResponses.back();
+                const auto h3 = valueNear (h.h3.hz, h.h3.db, 1000.0), h2 = valueNear (h.h2.hz, h.h2.db, 1000.0);
+                const auto exactH3 = exactClip (1000.0, 0.0, rate).harmonicsDb[1];
+                // No H2 in a symmetric clip, but this hard clip's aliasing and other harmonics leak into H2's window
+                // at about -57 dB.
+                check (h.levelDb == 0.0 && std::abs (h3 - exactH3) < 0.5 && h2 < -50.0,
+                       "Clip, from the 0 dBFS sweep at 1 kHz: H3 " + juce::String (h3, 2) + " dB, H2 " + juce::String (h2, 1)
+                           + " dB (the steady sine's exact H3 " + juce::String (exactH3, 2) + " dB; no H2: below -50)");
+
+                // A linear plugin makes none of these.
+                auto eqH = -200.0;
+
+                for (const auto& response : eq48.harmonicResponses)
+                    eqH = std::max ({ eqH, valueNear (response.h2.hz, response.h2.db, 1000.0),
+                                      valueNear (response.h3.hz, response.h3.db, 1000.0) });
+
+                // "Not harmonics" can not go below about -88 dB: the window's side lobes (-92 dB each), added up.
+                check (eq48.intermod.back().imdPercent < 0.001 && eq48.aliasingDb < -85.0 && eqH < -80.0 && eq48.noiseRmsDb <= -199.0,
+                       "EQ: IMD " + juce::String (eq48.intermod.back().imdPercent, 5) + "%, not harmonics "
+                           + juce::String (eq48.aliasingDb, 1) + " dB, H2/H3 at most " + juce::String (eqH, 1)
+                           + " dB, noise " + (eq48.noiseRmsDb <= -199.0 ? juce::String ("none") : juce::String (eq48.noiseRmsDb, 1))
+                           + " (expected below 0.001%, -85 dB, -80 dB, none)");
+            }
 
             setMode (*testFx, "Compressor");
             play (inspector);
@@ -930,12 +1127,16 @@ int main (int argc, char* argv[])
             setMode (*testFx, "Gate");
             play (inspector);
             const auto gate = inspector.measureNow ({}, nullptr);
+            // It opens at -60 dB RMS: a sine's peak is 3.0103 dB above its RMS, so at -56.9897 dBFS peak.
+            const auto gateExpected = -60.0 + 10.0 * std::log10 (2.0);
             check (gate.gateClosedAtDb && *gate.gateClosedAtDb == -58.0 && gate.gateOpenAtDb && *gate.gateOpenAtDb == -56.0
+                       && gate.gateThresholdDb && std::abs (*gate.gateThresholdDb - gateExpected) < 0.02
                        && gate.gateGainDb.front() < -60.0,
-                   "Gate: 20 dB or more down at " + (gate.gateClosedAtDb ? juce::String (*gate.gateClosedAtDb, 0) : juce::String ("none"))
-                       + " dBFS, open at " + (gate.gateOpenAtDb ? juce::String (*gate.gateOpenAtDb, 0) : juce::String ("none"))
-                       + ", at -100 dBFS " + juce::String (gate.gateGainDb.front(), 1)
-                       + " dB (it opens at -60 dB RMS = -56.99 dBFS peak: expected -58, -56, and below -60 dB)");
+                   "Gate: closes below " + (gate.gateThresholdDb ? juce::String (*gate.gateThresholdDb, 3) : juce::String ("none"))
+                       + " dBFS (between the 2 dB steps " + (gate.gateClosedAtDb ? juce::String (*gate.gateClosedAtDb, 0) : juce::String ("none"))
+                       + " and " + (gate.gateOpenAtDb ? juce::String (*gate.gateOpenAtDb, 0) : juce::String ("none"))
+                       + "); at -100 dBFS " + juce::String (gate.gateGainDb.front(), 1)
+                       + " dB (expected " + juce::String (gateExpected, 3) + " within 0.02, -58, -56, below -60 dB)");
 
             setMode (*testFx, "Bias shift");
             play (inspector);
@@ -981,6 +1182,16 @@ int main (int argc, char* argv[])
                            + "%, alone " + juce::String (bias.aloneThdPercent, 3) + "% (expected over 5 times)");
             }
 
+            // Noise: Test FX adds white noise of -80 dB RMS.
+            setMode (*testFx, "Gain");
+            setParameter (*testFx, "Noise", 60.0f / 100.0f);  // -80 on -140..-40
+            play (inspector);
+            const auto noisy = inspector.measureNow ({}, nullptr);
+            check (std::abs (noisy.noiseRmsDb + 80.0) < 0.1,
+                   "Noise: silence in gives " + juce::String (noisy.noiseRmsDb, 2) + " dBFS RMS (Test FX adds -80.00)");
+            setParameter (*testFx, "Noise", 0.0f);  // off
+            play (inspector);
+
             std::cout << "Save report (into a temporary folder)\n";
             {
                 check (report::defaultParent().getFileName() == "Inspector reports" && ! report::defaultParent().isAChildOf (repo),
@@ -996,11 +1207,13 @@ int main (int argc, char* argv[])
                                           "response.png", "response by level.png", "eq split.png", "gain.png", "thd.png",
                                           "curve.png", "harmonics 100 Hz 0 dBFS.png", "harmonics 1000 Hz 0 dBFS.png",
                                           "harmonics 3000 Hz 0 dBFS.png", "steps.csv", "after loud.csv", "gate.csv",
-                                          "steps.png", "after loud.png", "gate.png" })
+                                          "steps.png", "after loud.png", "gate.png", "harmonics by frequency.csv",
+                                          "intermod.csv", "h2 h3 by frequency.png", "two tones 0 dBFS.png", "aliasing.png",
+                                          "noise.png" })
                     if (folder.getChildFile (name).getSize() == 0)
                         missing.add (name);
 
-                check (error.isEmpty() && missing.isEmpty(), "writes all 20 files" + (missing.isEmpty() ? juce::String()
+                check (error.isEmpty() && missing.isEmpty(), "writes all 26 files" + (missing.isEmpty() ? juce::String()
                                                                                                          : ", missing: " + missing.joinIntoString (", "))
                                                                  + error);
 
@@ -1040,6 +1253,7 @@ int main (int argc, char* argv[])
                     report::save (comp, folder.getSiblingFile (folder.getFileName() + " compressor"));
                     report::save (gate, folder.getSiblingFile (folder.getFileName() + " gate"));
                     report::save (bias, folder.getSiblingFile (folder.getFileName() + " bias shift"));
+                    report::save (clip, folder.getSiblingFile (folder.getFileName() + " clip"));
                     std::cout << "        (kept: " << folder.getFullPathName() << ", and with compressor, gate, bias shift)\n";
                 }
             }

@@ -18,10 +18,14 @@ void curve (Plot&, const measure::Results&);
 void steps (Plot&, const measure::Results&);
 void afterLoud (Plot&, const measure::Results&);
 void gate (Plot&, const measure::Results&);
+void harmonicsByFrequency (Plot&, const measure::Results&, double levelDb);
+// choice: 0, 1, 2 = two tones at intermodLevelsDb; 3 = the loud 5 kHz tone; 4 = silence (noise).
+void spectrum (Plot&, const measure::Results&, int choice);
 } // namespace plots
 
-// Measure's results as tabs: Response, Levels, EQ split, Gain, THD, Harmonics (pick the frequency and level), Curve,
-// Memory (pick Steps, After loud or Gate), Numbers.
+// Measure's results as tabs: Response, Levels, EQ split, Gain, THD, Harmonics (pick the frequency and level),
+// H2/H3 (by input frequency; pick the sweep level), Spectra (two tones, loud 5 kHz, silence), Curve, Memory (pick
+// Steps, After loud or Gate), Numbers.
 class ResultsView final : public juce::Component
 {
 public:
@@ -37,8 +41,10 @@ public:
 private:
     void showHarmonics();
     void showMemory();
+    void showByFrequency();
+    void showSpectrum();
 
-    static constexpr int numbersTab = 8;
+    static constexpr int numbersTab = 10;
 
     // A tab that lays out its children whenever the tabs resize it.
     struct Tab final : public juce::Component
@@ -49,9 +55,10 @@ private:
 
     std::shared_ptr<const measure::Results> results;
     juce::TabbedComponent tabs { juce::TabbedButtonBar::TabsAtTop };
-    Plot responsePlot, levelsPlot, eqSplitPlot, gainPlot, thdPlot, curvePlot, harmonicsPlot, memoryPlot;
-    Tab harmonicsTab, memoryTab;
-    juce::ComboBox harmonicsHz, harmonicsLevel, memoryChoice;
+    Plot responsePlot, levelsPlot, eqSplitPlot, gainPlot, thdPlot, curvePlot, harmonicsPlot, memoryPlot, byFrequencyPlot,
+        spectrumPlot;
+    Tab harmonicsTab, memoryTab, byFrequencyTab, spectrumTab;
+    juce::ComboBox harmonicsHz, harmonicsLevel, memoryChoice, byFrequencyLevel, spectrumChoice;
     juce::TextEditor numbers;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (ResultsView)

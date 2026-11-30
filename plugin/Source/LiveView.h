@@ -40,6 +40,7 @@ private:
     void timerCallback() override;
     void sourceChanged();
     void chooseFile();
+    static void nameSlider (juce::Slider& slider, const juce::String& name, const juce::String& unit, int decimals);
     void paintCurve (juce::Graphics&, juce::Rectangle<float> area) const;
     void paintSpectrum (juce::Graphics&, juce::Rectangle<float> area) const;
     void paintLevels (juce::Graphics&, juce::Rectangle<float> area) const;

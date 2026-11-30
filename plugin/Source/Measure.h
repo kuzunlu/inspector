@@ -31,7 +31,7 @@ struct LevelPoint
 struct LevelSweep
 {
     double hz = 0.0;
-    std::vector<LevelPoint> points;            // -60 to +6 dBFS in 2 dB steps
+    std::vector<LevelPoint> points;            // -60 to +6 dBFS in 1 dB steps
     double smallSignalGainDb = 0.0;            // the gain at -40 dBFS
     std::optional<double> compressionInDb;     // input level where the gain is 1 dB below the small-signal gain
     std::optional<double> thdOnePercentInDb;   // input level where THD reaches 1%
@@ -44,12 +44,14 @@ struct Results
     juce::Time when;
     bool cancelled = false;
 
-    // Latency: a click at -20 dBFS; the output's biggest sample. Everything after this is lined up with it.
+    // Latency: a click at -20 dBFS; where the output starts (the first sample at 10% of its peak or more: a filter
+    // moves the peak later, not the start). Everything after this is lined up with it.
     int reportedLatency = 0, measuredLatency = 0;
     bool latencyFound = false;
 
     // Small-signal frequency response: an exponential sine sweep (Farina's method) at -40 dBFS.
-    // 1/24 octave points from 20 Hz. The output's linear part only: the harmonics are separated out.
+    // 1/48 octave points from 20 Hz, each the energy of its own band. The output's linear part only: the harmonics
+    // are separated out.
     std::vector<double> responseHz, responseDb;
 
     // The same sweep at every level of responseLevelsDb, on responseHz.
@@ -70,6 +72,48 @@ struct Results
     bool hasEqBeforeClipping() const  { return clipsEnoughToSplit() && eqChangeDb >= 1.0; }
 
     std::vector<LevelSweep> levelSweeps;       // 100 Hz, 1 kHz, 3 kHz
+
+    // A line on a frequency axis: a spectrum to show, or a response.
+    struct Line
+    {
+        std::vector<double> hz, db;
+    };
+
+    // Harmonic responses from the same sweeps: H2 and H3 made by each input frequency, against its fundamental, dB.
+    // (Harmonic k of a log sweep is the sweep itself, L ln k seconds early, so its part of the deconvolution read at
+    // k x f is the harmonic that input frequency f makes.) Input frequencies from 30 Hz up to 20 kHz / k.
+    struct HarmonicResponse
+    {
+        double levelDb = 0.0;
+        Line h2, h3;
+    };
+
+    std::vector<HarmonicResponse> harmonicResponses;  // one per sweep level
+
+    // Intermodulation: two tones (intermodHz), each at half the level, at each of intermodLevelsDb (peak of both).
+    // Products m f1 + n f2 of order 2 to 5 below 20 kHz; levels against one tone (the mean of the two).
+    struct Intermod
+    {
+        double levelDb = 0.0;
+        double imdPercent = 0.0;                   // all products together, against the two tones together
+        double differenceDb = 0.0;                 // f2 - f1
+        double lowDb = 0.0, highDb = 0.0;          // 2 f1 - f2 and 2 f2 - f1: next to the tones, the easiest to hear
+        Line spectrum;                             // the output, to show
+    };
+
+    std::vector<Intermod> intermod;
+
+    // Aliasing: a sine at aliasingHz, 0 dBFS. Everything from 20 Hz to 20 kHz that is not one of its harmonics,
+    // against the fundamental (in a plugin that is not noisy, this is aliasing: harmonics above half the sample
+    // rate folding back down).
+    double aliasingDb = -200.0;
+    double aliasingPeakHz = 0.0, aliasingPeakDb = -200.0;  // the strongest of them
+    Line aliasingSpectrum;
+
+    // Noise floor: silence in. The output's RMS (dBFS) and its strongest line (hum shows here).
+    double noiseRmsDb = -200.0;
+    double noisePeakHz = 0.0, noisePeakDb = -200.0;
+    Line noiseSpectrum;
 
     // Memory: how the plugin changes over time. A 1 kHz tone; its gain is read in windows of 2 periods (2 ms), every
     // 0.5 ms. The window 5 ms after a level change is the "at once" value (a plain filter's ringing has died away by
@@ -92,9 +136,11 @@ struct Results
     double aloneThdPercent = 0.0, afterLoudThdPercent = 0.0;  // THD alone, and at 5 ms after the loud part (2 ms)
     std::optional<double> recoveryMs;                         // only when the change is 0.1 dB or more
 
-    // Gate: 1 kHz from -100 to -30 dBFS in 2 dB steps; gain against the gain at -30 dBFS.
+    // Gate: 1 kHz from -100 to -30 dBFS in 2 dB steps; gain against the gain at -30 dBFS. Where it closes, the gap
+    // between the two levels is halved 7 times (to about 0.02 dB); those levels are in the lists too.
     std::vector<double> gateLevelsDb, gateGainDb;
-    std::optional<double> gateClosedAtDb, gateOpenAtDb;       // the last level 20 dB down, and the next one up
+    std::optional<double> gateClosedAtDb, gateOpenAtDb;       // the last 2 dB step 20 dB down, and the next one up
+    std::optional<double> gateThresholdDb;                    // the level where it closes, to about 0.02 dB
 
     // Input-to-output curve: 2 periods of a 50 Hz sine at 0 dBFS, lined up by the latency.
     std::vector<float> curveIn, curveOut;
@@ -114,6 +160,12 @@ Results run (juce::AudioProcessor& plugin, const Settings& settings, const std::
 // The level sweep's input levels and frequencies.
 std::vector<double> levelSweepDbs();
 inline const std::vector<double> levelSweepHz { 100.0, 1000.0, 3000.0 };
+
+// The intermodulation tones and levels, and the aliasing tone (at 48, 44.1 and 96 kHz its aliases do not land on
+// its own harmonics).
+inline constexpr double intermodHz1 = 1000.0, intermodHz2 = 1200.0;
+inline const std::vector<double> intermodLevelsDb { -20.0, -10.0, 0.0 };
+inline constexpr double aliasingHz = 5000.0;
 
 // The memory tests' tone, and the gate test's levels (-100 to -30 dBFS in 2 dB steps).
 inline constexpr double memoryHz = 1000.0;

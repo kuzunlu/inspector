@@ -28,7 +28,8 @@ void Plot::clear()
 
 juce::Rectangle<float> Plot::plotArea() const
 {
-    return getLocalBounds().toFloat().withTrimmedLeft (56.0f).withTrimmedRight (12.0f).withTrimmedTop (24.0f)
+    // Room at the top for the title and, on its own line, the note.
+    return getLocalBounds().toFloat().withTrimmedLeft (56.0f).withTrimmedRight (12.0f).withTrimmedTop (40.0f)
         .withTrimmedBottom (36.0f);
 }
 
@@ -77,9 +78,12 @@ void Plot::paint (juce::Graphics& g)
     g.setFont (12.0f);
     g.drawText (xLabel, juce::Rectangle<float> (area.getX(), area.getBottom() + 17.0f, area.getWidth(), 16.0f),
                 juce::Justification::centred);
+    g.setFont (juce::FontOptions (13.0f, juce::Font::bold));
     g.drawText (title + (yLabel.isNotEmpty() ? "   (" + yLabel + ")" : juce::String()),
                 juce::Rectangle<float> (area.getX(), 3.0f, area.getWidth(), 18.0f), juce::Justification::left);
-    g.drawText (note, juce::Rectangle<float> (area.getX(), 3.0f, area.getWidth(), 18.0f), juce::Justification::right);
+    g.setFont (12.0f);
+    g.setColour (juce::Colour (0xffffc266));
+    g.drawText (note, juce::Rectangle<float> (area.getX(), 20.0f, area.getWidth(), 16.0f), juce::Justification::left);
 
     {
         juce::Graphics::ScopedSaveState state (g);

@@ -185,9 +185,9 @@ void InspectorEditor::load (const juce::File& file)
 void InspectorEditor::updateSize()
 {
     if (pluginEditor != nullptr)
-        setSize (std::max (800, pluginEditor->getWidth()), barHeight + pluginEditor->getHeight() + panelHeight());
+        setSize (std::max (minimumWidth, pluginEditor->getWidth()), barHeight + pluginEditor->getHeight() + panelHeight());
     else
-        setSize (800, barHeight + 200 + panelHeight());
+        setSize (minimumWidth, barHeight + 200 + panelHeight());
 
     resized();
 }
