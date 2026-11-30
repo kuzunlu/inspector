@@ -29,12 +29,15 @@ the project.
 ## Layout
 
 - `plugin/Source/`: Inspector (one target, VST3 + Standalone). Company "Kursat", manufacturer code "Kurs",
-  plugin code "Insp" (never change it).
+  plugin code "Insp" (never change it). `PluginProcessor` (hosting, state), `PluginEditor` (window), `LiveTap`
+  (ring buffer: audio thread writes input before and output after the plugin, channel 1 only, lined up by the
+  plugin's latency), `LiveView` (curve, spectra, levels), `Analysis` (spectrum, sine level, peak, RMS; no GUI).
 - `testfx/Source/`: Inspector Test FX, a VST3 only for the checks (plugin code "Itfx"). Its modes are simple and
   fixed (planned: eq alone, hard clip, eq -> clip -> eq, bias-shift memory, compressor/sag, gate), so a FAIL always
   means Inspector is wrong. Change its numbers only on purpose, together with the checks. Today it has one
-  parameter, Gain (-24..+24 dB, default 0 dB = exactly unchanged): the checks use it to prove the audio really goes
-  through the loaded plugin.
+  parameters, Gain (-24..+24 dB) and Latency (a plain delay, 0..4800 samples, reported as latency; it takes effect
+  at prepareToPlay). The defaults leave the audio exactly unchanged.
+  A VST3 parameter set from the host reaches the plugin with the next processed block, not before prepareToPlay.
 - `tests/AnalyzerTest.cpp`: the checks.
 
 custom-amp (C:\custom-amp) is NOT part of this project. It was only an example of how the user sets up and releases
@@ -45,6 +48,10 @@ projects. It may be used as a manual "real world" test, never in check.bat (the 
 - Checks print "ok"/"FAIL" lines with the measured number and the expected one.
 - Every check must FAIL when the thing it tests is switched off. Try that once for each new check.
 - Report measured numbers, not "it sounds right". The user often can not listen while we work.
+- Spectrum levels: `analysis::sineAmplitude` adds the power of the bins around a frequency and divides by the
+  window's noise bandwidth (Blackman-Harris: 2.0 bins). Without that division an absolute level is 3 dB high
+  (custom-amp's SignalView skips it because it only uses ratios). Checked: 1 kHz between two bins reads -6.021 dBFS
+  for a 0.5 sine.
 - No Python in the project.
 - Releases are made locally with a `release.ps1` (no GitHub Actions minutes). Pushing a tag is the publishing step:
   always ask the user first.
@@ -56,7 +63,7 @@ projects. It may be used as a manual "real world" test, never in check.bat (the 
 3. Load a VST3 and show its editor; live audio passes through it. (done: Load plugin menu of the normal VST3
    folders + Browse, Unload; the state keeps the plugin and its own state)
 4. Live mode for guitar: live input-to-output curve, input and output spectrum, levels. The audio thread only copies
-   input and output into a ring buffer (no allocation); the screen reads it about 30 times a second.
+   input and output into a ring buffer (no allocation); the screen reads it about 30 times a second. (done)
 5. Offline Measure (live audio stops; one thread, chosen sample rate and block size, so results repeat exactly):
    latency (a click, cross-correlation), small-signal response (Farina sweep at -40 dBFS, harmonic responses from
    the same sweep), level sweep at 100 Hz / 1 kHz / 3 kHz (gain, THD, H2-H9, even against odd; harmonics like

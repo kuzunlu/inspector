@@ -1,6 +1,6 @@
 // Inspector Test FX: the plugin the checks measure. Its modes are simple and fixed, so the checks know exactly
-// what Inspector must find. For now it has one mode: a plain gain (0 dB by default = the audio passes through
-// unchanged).
+// what Inspector must find. For now: a plain gain, then a plain delay that it reports as its latency.
+// The defaults (0 dB, 0 samples) leave the audio exactly unchanged.
 
 #include <juce_audio_processors/juce_audio_processors.h>
 
@@ -17,9 +17,20 @@ public:
         addParameter (gainDb = new juce::AudioParameterFloat (juce::ParameterID { "gain_db", 1 }, "Gain",
                                                               juce::NormalisableRange<float> (-24.0f, 24.0f), 0.0f,
                                                               juce::AudioParameterFloatAttributes().withLabel ("dB")));
+        addParameter (latency = new juce::AudioParameterInt (juce::ParameterID { "latency", 1 }, "Latency", 0, 4800, 0,
+                                                             juce::AudioParameterIntAttributes().withLabel ("samples")));
     }
 
-    void prepareToPlay (double, int) override {}
+    // The latency changes only here, like in many real plugins (a DAW calls this again after a change).
+    void prepareToPlay (double, int) override
+    {
+        delaySamples = latency->get();
+        setLatencySamples (delaySamples);
+        delayLine.setSize (2, std::max (1, delaySamples));
+        delayLine.clear();
+        delayPos = 0;
+    }
+
     void releaseResources() override {}
 
     bool isBusesLayoutSupported (const BusesLayout& layouts) const override
@@ -36,6 +47,23 @@ public:
     void processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer&) override
     {
         buffer.applyGain (juce::Decibels::decibelsToGain (gainDb->get()));
+
+        if (delaySamples == 0)
+            return;
+
+        const auto channels = std::min (buffer.getNumChannels(), delayLine.getNumChannels());
+
+        for (int i = 0; i < buffer.getNumSamples(); ++i)
+        {
+            for (int ch = 0; ch < channels; ++ch)
+            {
+                const auto x = buffer.getSample (ch, i);
+                buffer.setSample (ch, i, delayLine.getSample (ch, delayPos));
+                delayLine.setSample (ch, delayPos, x);
+            }
+
+            delayPos = (delayPos + 1) % delaySamples;
+        }
     }
 
     using AudioProcessor::processBlock;
@@ -56,18 +84,29 @@ public:
 
     void getStateInformation (juce::MemoryBlock& destData) override
     {
-        juce::MemoryOutputStream (destData, false).writeFloat (gainDb->get());
+        juce::MemoryOutputStream stream (destData, false);
+        stream.writeFloat (gainDb->get());
+        stream.writeInt (latency->get());
     }
 
     void setStateInformation (const void* data, int sizeInBytes) override
     {
+        juce::MemoryInputStream stream (data, (size_t) sizeInBytes, false);
+
         if (sizeInBytes >= (int) sizeof (float))
-            *gainDb = juce::MemoryInputStream (data, (size_t) sizeInBytes, false).readFloat();
+            *gainDb = stream.readFloat();
+
+        if (sizeInBytes >= (int) (sizeof (float) + sizeof (int)))
+            *latency = stream.readInt();
     }
 
 private:
     juce::AudioParameterFloat* gainDb = nullptr;  // owned by the AudioProcessor
+    juce::AudioParameterInt* latency = nullptr;   // owned by the AudioProcessor
 
+    int delaySamples = 0;
+    juce::AudioBuffer<float> delayLine;
+    int delayPos = 0;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (TestFxProcessor)
 };

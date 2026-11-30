@@ -48,6 +48,8 @@ juce_add_plugin(Inspector
 
 target_sources(Inspector
     PRIVATE
+        plugin/Source/Analysis.cpp
+        plugin/Source/LiveView.cpp
         plugin/Source/PluginEditor.cpp
         plugin/Source/PluginProcessor.cpp)
 
@@ -108,6 +110,8 @@ juce_add_console_app(AnalyzerTest
 
 target_sources(AnalyzerTest
     PRIVATE
+        plugin/Source/Analysis.cpp
+        plugin/Source/LiveView.cpp
         plugin/Source/PluginEditor.cpp
         plugin/Source/PluginProcessor.cpp
         tests/AnalyzerTest.cpp)
@@ -123,6 +127,7 @@ target_compile_definitions(AnalyzerTest
 target_link_libraries(AnalyzerTest
     PRIVATE
         juce::juce_audio_utils
+        juce::juce_dsp
         juce::juce_recommended_config_flags
         juce::juce_recommended_warning_flags)
 

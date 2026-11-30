@@ -35,6 +35,7 @@ void InspectorProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
         plugin->setRateAndBufferSizeDetails (sampleRate, samplesPerBlock);
         plugin->prepareToPlay (sampleRate, samplesPerBlock);
         setLatencySamples (plugin->getLatencySamples());
+        liveTap.setLatency (plugin->getLatencySamples());
     }
 
     pluginBuffer = makePluginBuffer (plugin.get(), samplesPerBlock);
@@ -64,6 +65,20 @@ bool InspectorProcessor::isBusesLayoutSupported (const BusesLayout& layouts) con
 void InspectorProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi)
 {
     juce::ScopedNoDenormals noDenormals;
+    const auto n = buffer.getNumSamples();
+    const auto tap = getTotalNumInputChannels() > 0 && getTotalNumOutputChannels() > 0;
+
+    if (tap)
+        liveTap.writeInput (buffer.getReadPointer (0), n);
+
+    runPlugin (buffer, midi);
+
+    if (tap)
+        liveTap.writeOutput (buffer.getReadPointer (0), n);
+}
+
+void InspectorProcessor::runPlugin (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi)
+{
     const auto numIn = getTotalNumInputChannels();
     const auto numOut = getTotalNumOutputChannels();
     const auto n = buffer.getNumSamples();
@@ -237,6 +252,7 @@ void InspectorProcessor::swapPlugin (std::unique_ptr<juce::AudioPluginInstance> 
 
     newPlugin.reset();  // the old one, deleted outside the lock
     setLatencySamples (plugin != nullptr ? plugin->getLatencySamples() : 0);
+    liveTap.setLatency (getLatencySamples());
 
     if (editor != nullptr)
         editor->pluginChanged();

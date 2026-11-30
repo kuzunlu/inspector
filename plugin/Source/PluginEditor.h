@@ -1,10 +1,11 @@
 #pragma once
 
+#include "LiveView.h"
 #include "PluginProcessor.h"
 
 #include <juce_gui_basics/juce_gui_basics.h>
 
-// Inspector's window: a bar to load a plugin, and the loaded plugin's own window below it.
+// Inspector's window: a bar to load a plugin, the loaded plugin's own window below it, and the live view below that.
 class InspectorEditor final : public juce::AudioProcessorEditor,
                               private juce::ComponentListener
 {
@@ -29,13 +30,14 @@ private:
     void updateSize();
 
     InspectorProcessor& processor;
-    juce::TextButton loadButton { "Load plugin..." }, unloadButton { "Unload" };
+    juce::TextButton loadButton { "Load plugin..." }, unloadButton { "Unload" }, liveButton { "Live" };
     juce::Label status;
     std::unique_ptr<juce::AudioProcessorEditor> pluginEditor;
     std::unique_ptr<juce::FileChooser> chooser;
     juce::StringArray menuFiles;
+    LiveView liveView { processor };
 
-    static constexpr int barHeight = 36;
+    static constexpr int barHeight = 36, liveHeight = 240;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (InspectorEditor)
 };

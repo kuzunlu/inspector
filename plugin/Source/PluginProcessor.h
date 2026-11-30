@@ -2,6 +2,8 @@
 
 #include <juce_audio_processors/juce_audio_processors.h>
 
+#include "LiveTap.h"
+
 // Inspector: loads another plugin (VST3) and measures it from the outside.
 // Live audio goes through the loaded plugin; with none loaded it passes through unchanged.
 class InspectorProcessor final : public juce::AudioProcessor
@@ -45,7 +47,13 @@ public:
     // The .vst3 files in the normal VST3 folders. They are only found, not loaded.
     juce::StringArray findInstalledPlugins();
 
+    // The newest input and output, for the live view (the audio thread writes it, the message thread reads it).
+    LiveTap liveTap;
+    bool showLive = true;  // what the window shows (kept while the window is closed)
+
 private:
+    void runPlugin (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midi);
+
     juce::String loadPlugin (const juce::PluginDescription& description, const juce::MemoryBlock* state);
     void swapPlugin (std::unique_ptr<juce::AudioPluginInstance> newPlugin, juce::AudioBuffer<float> newBuffer);
 

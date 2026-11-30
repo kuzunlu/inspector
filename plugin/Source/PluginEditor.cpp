@@ -5,9 +5,21 @@ InspectorEditor::InspectorEditor (InspectorProcessor& p)
 {
     loadButton.onClick = [this] { showLoadMenu(); };
     unloadButton.onClick = [this] { processor.unloadPlugin(); };
+    liveButton.setClickingTogglesState (true);
+    liveButton.setToggleState (processor.showLive, juce::dontSendNotification);
+    liveButton.onClick = [this]
+    {
+        processor.showLive = liveButton.getToggleState();
+        liveView.setVisible (processor.showLive);
+        updateSize();
+    };
+
     addAndMakeVisible (loadButton);
     addAndMakeVisible (unloadButton);
+    addAndMakeVisible (liveButton);
     addAndMakeVisible (status);
+    addChildComponent (liveView);
+    liveView.setVisible (processor.showLive);
 
     pluginChanged();
 }
@@ -25,10 +37,14 @@ void InspectorEditor::paint (juce::Graphics& g)
 
     if (pluginEditor == nullptr)
     {
+        auto area = getLocalBounds().withTrimmedTop (barHeight);
+
+        if (processor.showLive)
+            area.removeFromBottom (liveHeight);
+
         g.setColour (juce::Colours::white);
         g.setFont (20.0f);
-        g.drawText (juce::String ("Inspector ") + INSPECTOR_VERSION, getLocalBounds().withTrimmedTop (barHeight),
-                    juce::Justification::centred);
+        g.drawText (juce::String ("Inspector ") + INSPECTOR_VERSION, area, juce::Justification::centred);
     }
 }
 
@@ -38,8 +54,11 @@ void InspectorEditor::resized()
     loadButton.setBounds (bar.removeFromLeft (120));
     bar.removeFromLeft (4);
     unloadButton.setBounds (bar.removeFromLeft (70));
+    bar.removeFromLeft (4);
+    liveButton.setBounds (bar.removeFromLeft (60));
     bar.removeFromLeft (8);
     status.setBounds (bar);
+    liveView.setBounds (getLocalBounds().removeFromBottom (liveHeight));
 
     if (pluginEditor != nullptr)
         pluginEditor->setTopLeftPosition (0, barHeight);
@@ -146,10 +165,12 @@ void InspectorEditor::load (const juce::File& file)
 
 void InspectorEditor::updateSize()
 {
+    const auto live = processor.showLive ? liveHeight : 0;
+
     if (pluginEditor != nullptr)
-        setSize (std::max (500, pluginEditor->getWidth()), pluginEditor->getHeight() + barHeight);
+        setSize (std::max (700, pluginEditor->getWidth()), barHeight + pluginEditor->getHeight() + live);
     else
-        setSize (600, 400);
+        setSize (700, barHeight + 200 + live);
 
     resized();
 }

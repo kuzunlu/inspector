@@ -3,6 +3,8 @@
 //
 //   AnalyzerTest <repo folder>     (check.bat passes it)
 
+#include "../plugin/Source/Analysis.h"
+#include "../plugin/Source/LiveView.h"
 #include "../plugin/Source/PluginEditor.h"
 #include "../plugin/Source/PluginProcessor.h"
 
@@ -206,6 +208,63 @@ int main (int argc, char* argv[])
                    "loaded again while the window is open: the window shows it");
 
             editor.reset();
+        }
+    }
+
+    {
+        std::cout << "Live view: Inspector Test FX at -6 dB with 100 samples of latency\n";
+        InspectorProcessor inspector;
+        inspector.loadPlugin (testFxFile);
+        auto* testFx = inspector.getPlugin();
+        auto* gain = testFx != nullptr ? findParameter (*testFx, "Gain") : nullptr;
+        auto* latency = testFx != nullptr ? findParameter (*testFx, "Latency") : nullptr;
+        check (gain != nullptr && latency != nullptr, "has its Gain and Latency parameters");
+
+        if (gain != nullptr && latency != nullptr)
+        {
+            gain->setValue (0.375f);              // -6 dB on -24..+24 dB
+            latency->setValue (100.0f / 4800.0f);  // 100 samples on 0..4800
+
+            // A VST3 parameter reaches the plugin with the next block, and the latency changes only at prepareToPlay:
+            // the first play delivers it, the second one (prepared again) has it.
+            play (inspector);
+            play (inspector);
+            check (inspector.getLatencySamples() == 100,
+                   "tells the DAW the plugin's latency: " + juce::String (inspector.getLatencySamples()) + " samples (expected 100)");
+
+            // The newest 4096 output samples, each paired with the input sample that made it (100 samples earlier).
+            std::vector<float> in, out;
+            const auto read = inspector.liveTap.read (in, out, LiveView::samples);
+            check (read, "the live tap has the newest " + juce::String (LiveView::samples) + " samples");
+
+            if (read)
+            {
+                // A plain gain must give a straight line, exactly: out = gain x in for every pair.
+                const auto g = juce::Decibels::decibelsToGain (-6.0f);
+                double worst = 0.0;
+
+                for (size_t i = 0; i < in.size(); ++i)
+                    worst = std::max (worst, (double) std::abs (out[i] - g * in[i]));
+
+                check (worst < 1e-6, "input-to-output curve is the straight line out = -6 dB x in: biggest distance "
+                                         + dB (worst) + " (expected below -120 dB)");
+
+                // What the live view shows.
+                const auto frame = LiveView::analyse (in, out, rate);
+                const auto inPeakDb = analysis::toDb (frame.inPeak), outPeakDb = analysis::toDb (frame.outPeak);
+                const auto gainDb = analysis::toDb (frame.outRms / frame.inRms);
+                check (std::abs (inPeakDb + 6.021) < 0.01 && std::abs (outPeakDb + 12.021) < 0.01,
+                       "peaks: input " + juce::String (inPeakDb, 3) + " dBFS, output " + juce::String (outPeakDb, 3)
+                           + " dBFS (expected -6.021 and -12.021)");
+                check (std::abs (gainDb + 6.0) < 0.001, "gain (RMS) " + gainText (gainDb) + " (expected -6.000 dB)");
+
+                // The spectrum: 1 kHz falls between two bins here (85.33 x 11.72 Hz), so this tests the added-up bins.
+                const auto inSineDb = analysis::toDb (analysis::sineAmplitude (frame.inSpectrum, 1000.0));
+                const auto outSineDb = analysis::toDb (analysis::sineAmplitude (frame.outSpectrum, 1000.0));
+                check (std::abs (inSineDb + 6.021) < 0.02 && std::abs (outSineDb + 12.021) < 0.02,
+                       "spectrum at 1 kHz: input " + juce::String (inSineDb, 3) + " dBFS, output "
+                           + juce::String (outSineDb, 3) + " dBFS (expected -6.021 and -12.021)");
+            }
         }
     }
 
