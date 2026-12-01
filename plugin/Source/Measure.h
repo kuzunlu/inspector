@@ -56,6 +56,18 @@ struct Results
     // are separated out.
     std::vector<double> responseHz, responseDb;
 
+    // From the same sweep, after the latency (the plugin's pure delay taken off): the phase (degrees, -180 to 180)
+    // and the group delay (ms: how late each frequency comes out) on responseHz, and the impulse response (the
+    // linear part, band-limited to the sweep's 10 Hz to 20 kHz) from 2 ms before the latency on.
+    std::vector<double> phaseDeg, groupDelayMs;
+    std::vector<double> impulseMs, impulse;
+
+    // Stereo, from the same -40 dBFS sweep (the same signal into every input): the response of output channel 2
+    // (right), of mid = (left + right) / 2 and of side = (left - right) / 2, on responseHz. A plugin with one output
+    // channel counts as mono: right = left.
+    bool stereoOut = false;
+    std::vector<double> rightDb, midDb, sideDb;
+
     // The same sweep at every level of responseLevelsDb, on responseHz.
     struct LevelResponse
     {
@@ -112,6 +124,18 @@ struct Results
     double aliasingPeakHz = 0.0, aliasingPeakDb = -200.0;  // the strongest of them
     Line aliasingSpectrum;
 
+    // Aliasing sweep: the same, for a sine at 0 dBFS at every aliasingSweepStepHz from that up to 20 kHz. For each
+    // tone: everything that is not a harmonic (dB against the fundamental), and the output's spectrum against the
+    // fundamental (dB, bins of binHz from 0 Hz, up to half the rate), for the spectrogram.
+    struct AliasingSweep
+    {
+        std::vector<double> inHz, notHarmonicsDb;
+        std::vector<std::vector<float>> spectraDb;
+        double binHz = 0.0;
+    };
+
+    AliasingSweep aliasingSweep;
+
     // Noise floor: silence in. The output's RMS (dBFS) and its strongest line (hum shows here).
     double noiseRmsDb = -200.0;
     double noisePeakHz = 0.0, noisePeakDb = -200.0;
@@ -151,6 +175,17 @@ struct Results
     double loopWidth = 0.0;
     bool isLoop() const                        { return loopWidth > 0.05; }
 
+    // CPU: a 1 kHz tone at -20 dBFS, 1 s at each block size from 32 up to the measuring block size (the plugin is
+    // prepared for that one; a host may always send fewer samples), each processBlock timed on this PC. The median
+    // and the worst time per block (microseconds), and both as a share of the block's own time (100% = no time left).
+    struct Performance
+    {
+        int blockSize = 0;
+        double medianUs = 0.0, worstUs = 0.0, percent = 0.0, worstPercent = 0.0;
+    };
+
+    std::vector<Performance> performance;
+
     // The model fitted to all of the above (EQ before -> clipping curve -> EQ after), and how far off it is.
     model::Fit model;
 
@@ -171,6 +206,7 @@ inline const std::vector<double> levelSweepHz { 100.0, 1000.0, 3000.0 };
 inline constexpr double intermodHz1 = 1000.0, intermodHz2 = 1200.0;
 inline const std::vector<double> intermodLevelsDb { -20.0, -10.0, 0.0 };
 inline constexpr double aliasingHz = 5000.0;
+inline constexpr double aliasingSweepStepHz = 100.0;
 
 // The memory tests' tone, and the gate test's levels (-100 to -30 dBFS in 2 dB steps).
 inline constexpr double memoryHz = 1000.0;

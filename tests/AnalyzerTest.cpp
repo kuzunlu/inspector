@@ -157,6 +157,16 @@ double testFxEqDb (double hz, double sampleRate)
                               * peak->getMagnitudeForFrequency (hz, sampleRate));
 }
 
+// Test FX's EQ as a complex number: magnitude and phase of the same filter designs.
+std::complex<double> testFxEq (double hz, double sampleRate)
+{
+    using Coefficients = juce::dsp::IIR::Coefficients<double>;
+    const auto highPass = Coefficients::makeFirstOrderHighPass (sampleRate, 200.0);
+    const auto peak = Coefficients::makePeakFilter (sampleRate, 1000.0, 1.0, juce::Decibels::decibelsToGain (6.0));
+    return std::polar (highPass->getMagnitudeForFrequency (hz, sampleRate) * peak->getMagnitudeForFrequency (hz, sampleRate),
+                       highPass->getPhaseForFrequency (hz, sampleRate) + peak->getPhaseForFrequency (hz, sampleRate));
+}
+
 // Test FX's Clip on a sampled sine, exactly: the DFT of one whole period (rate / hz samples) of clip (4 x a sin), with
 // the same float steps as Measure's sine and the plugin. Aliasing included: that is what a plugin without
 // oversampling really puts out.
@@ -347,6 +357,18 @@ int makePictures (const juce::File& testFxFile, const juce::File& folder)
         closeWindow (inspector, editor);
     }
 
+    {
+        inspector.liveScope = true;
+        std::unique_ptr<juce::AudioProcessorEditor> editor (inspector.createEditorAndMakeActive());
+
+        if (auto* live = findChild<LiveView> (*editor))
+            live->update();
+
+        savePicture (*editor, folder.getChildFile ("1 live scope.png"));
+        closeWindow (inspector, editor);
+        inspector.liveScope = false;
+    }
+
     inspector.releaseResources();
     inspector.measureNow ({}, nullptr);
     inspector.panel = InspectorProcessor::Panel::measure;
@@ -359,6 +381,25 @@ int makePictures (const juce::File& testFxFile, const juce::File& folder)
             tabs->setCurrentTabIndex (i);
             savePicture (*editor, folder.getChildFile (juce::String (i + 2) + " measure "
                                                        + tabs->getTabNames()[i].replace ("/", " ") + ".png"));
+        }
+    }
+
+    closeWindow (inspector, editor);
+
+    // A/B: the EQ clip EQ results held as B, then Test FX's Clip alone measured as A.
+    inspector.held = inspector.getResults();
+    setMode (*inspector.getPlugin(), "Clip");
+    play (inspector, block, false);
+    inspector.releaseResources();
+    inspector.measureNow ({}, nullptr);
+    editor.reset (inspector.createEditorAndMakeActive());
+
+    if (auto* tabs = findChild<juce::TabbedComponent> (*editor))
+    {
+        for (const auto* name : { "Response", "Gain" })
+        {
+            tabs->setCurrentTabIndex (tabs->getTabNames().indexOf (name));
+            savePicture (*editor, folder.getChildFile (juce::String ("A-B ") + name + ".png"));
         }
     }
 
@@ -696,6 +737,70 @@ int main (int argc, char* argv[])
                            + juce::String (spectrumPixels) + " in the spectrum (expected over 100 each)");
             }
 
+            // The scope, with Test FX also 100 samples late: it starts at the input's rising zero crossing, shows 3
+            // periods, and lines the output up by the latency (a plain gain: each wave over its own peak is the same).
+            setParameter (*testFx, "Latency", 100.0f / 4800.0f);
+            play (inspector);
+            play (inspector);  // prepared again: the latency is there now
+            inspector.liveScope = true;
+            {
+                LiveView view (inspector);
+                view.setSize (900, 276);
+                view.update();
+                const auto image = view.createComponentSnapshot (view.getLocalBounds(), false, 1.0f);
+
+                std::vector<float> scopeIn, scopeOut;
+                inspector.liveTap.read (scopeIn, scopeOut, LiveView::samples);
+                const auto inPeak = analysis::peak (scopeIn.data(), (int) scopeIn.size());
+                const auto outPeak = analysis::peak (scopeOut.data(), (int) scopeOut.size());
+                const auto window = LiveView::scopeWindow (rate, SignalGenerator::Kind::sine, 500.0);
+                const auto start = LiveView::scopeStart (scopeIn, inPeak, window);
+                const auto rising = start > 0 && scopeIn[(size_t) start - 1] < 0.0f && scopeIn[(size_t) start] >= 0.0f;
+                double worstShape = 0.0;
+
+                for (int i = 0; i < window; ++i)
+                    worstShape = std::max (worstShape, std::abs (scopeOut[(size_t) (start + i)] / outPeak - scopeIn[(size_t) (start + i)] / inPeak));
+
+                check (window == 288 && rising && worstShape < 0.01,
+                       "scope: " + juce::String (window) + " samples (3 periods of 500 Hz), from a rising zero crossing ("
+                           + (rising ? "yes" : "no") + "); output against input, each over its own peak, off by at most "
+                           + juce::String (worstShape, 4) + " (expected 288, yes, below 0.01: lined up by the 100 samples)");
+
+                // The orange line where scopePoint puts each output sample (every 6th), within 2 pixels.
+                const auto box = view.scopeBox();
+                int missed = 0, tried = 0;
+
+                for (int i = 0; i < window; i += 6, ++tried)
+                {
+                    const auto point = LiveView::scopePoint (box, i, window, scopeOut[(size_t) (start + i)], outPeak);
+                    auto found = false;
+
+                    for (int dx = -2; dx <= 2 && ! found; ++dx)
+                        for (int dy = -2; dy <= 2 && ! found; ++dy)
+                        {
+                            const auto c = image.getPixelAt (juce::roundToInt (point.x) + dx, juce::roundToInt (point.y) + dy);
+                            found = c.getRed() > 200 && c.getGreen() > 100 && c.getGreen() < 190 && c.getBlue() < 110;
+                        }
+
+                    missed += found ? 0 : 1;
+                }
+
+                check (missed == 0, "the scope draws the output where it is: " + juce::String (tried - missed) + " of "
+                                        + juce::String (tried) + " points on the orange line");
+
+                // Its axes on their own: up is up (a wave's peak 45% of the box above the middle), time goes right.
+                const auto top = LiveView::scopePoint (box, 0, window, 1.0, 1.0);
+                const auto end = LiveView::scopePoint (box, window - 1, window, -1.0, 1.0);
+                check (std::abs (top.y - (box.getCentreY() - 0.45f * box.getHeight())) < 0.01f && std::abs (top.x - box.getX()) < 0.01f
+                           && std::abs (end.x - box.getRight()) < 0.01f && end.y > box.getCentreY(),
+                       "scope axes: the peak 45% of the box above the middle, the first sample at the left, the last at the right");
+            }
+
+            inspector.liveScope = false;
+            setParameter (*testFx, "Latency", 0.0f);
+            play (inspector);
+            play (inspector);
+
             inspector.generator.kind = SignalGenerator::Kind::input;
             const auto back = play (inspector);
             check (std::abs (back.gainDb + 6.0) < 0.001,
@@ -751,6 +856,25 @@ int main (int argc, char* argv[])
             const auto flat = worstResponseError (r, [] (double) { return -6.0; });
             check (flat.db < 0.01, "small-signal response is flat at -6 dB: off by at most " + juce::String (flat.db, 4)
                                        + " dB from 20 Hz to 15 kHz (expected below 0.01)");
+
+            // The latency is taken off: no phase turn, no group delay, and the impulse at 0 ms.
+            double worstPhase = 0.0, worstDelay = 0.0;
+
+            for (size_t i = 0; i < r.responseHz.size() && i < r.phaseDeg.size(); ++i)
+                if (r.responseHz[i] >= 20.0 && r.responseHz[i] <= 15000.0)
+                {
+                    worstPhase = std::max (worstPhase, std::abs (r.phaseDeg[i]));
+                    worstDelay = std::max (worstDelay, std::abs (r.groupDelayMs[i]));
+                }
+
+            const auto peakAt = (size_t) std::distance (r.impulse.begin(), std::max_element (r.impulse.begin(), r.impulse.end(),
+                                                         [] (double x, double y) { return std::abs (x) < std::abs (y); }));
+            const auto peakMs = r.impulse.empty() ? 99.0 : r.impulseMs[peakAt];
+            check (! r.phaseDeg.empty() && worstPhase < 0.5 && worstDelay < 0.01 && std::abs (peakMs) < 0.01 && r.impulse[peakAt] > 0.0,
+                   "after the latency: phase within " + juce::String (worstPhase, 3) + " degrees, group delay within "
+                       + juce::String (worstDelay, 4) + " ms (20 Hz to 15 kHz), impulse peak at " + juce::String (peakMs, 3)
+                       + " ms, " + (r.impulse.empty() ? juce::String ("none") : juce::String (r.impulse[peakAt], 3))
+                       + " (expected below 0.5, below 0.01, 0 ms, above 0)");
 
             if (const auto* sweep = findSweep (r, 1000.0))
             {
@@ -812,6 +936,132 @@ int main (int argc, char* argv[])
                 if (settings.sampleRate == 48000.0)
                     check (eq.isLoop(), "input-to-output curve is a loop (the high-pass turns the phase at 50 Hz): gap "
                                             + juce::String (100.0 * eq.loopWidth, 1) + "% (expected above 1%)");
+            }
+
+            {
+                // The phase and the group delay against the filters' exact phase (and its slope, from points 0.1 Hz
+                // apart), 30 Hz to 15 kHz.
+                double phaseWorst = 0.0, delayWorst = 0.0, phaseAt = 0.0, delayAt = 0.0, lowDelayWorst = 0.0;
+
+                for (size_t i = 0; i < eq48.responseHz.size(); ++i)
+                {
+                    const auto hz = eq48.responseHz[i];
+
+                    if (hz < 30.0 || hz > 15000.0)
+                        continue;
+
+                    const auto exactPhase = std::arg (testFxEq (hz, rate)) * 180.0 / juce::MathConstants<double>::pi;
+                    const auto phaseMiss = std::abs (std::remainder (eq48.phaseDeg[i] - exactPhase, 360.0));
+                    const auto turn = std::arg (testFxEq (hz + 0.05, rate) / testFxEq (hz - 0.05, rate));
+                    const auto exactDelay = -1000.0 * turn / (juce::MathConstants<double>::twoPi * 0.1);
+                    const auto delayMiss = std::abs (eq48.groupDelayMs[i] - exactDelay);
+
+                    if (phaseMiss > phaseWorst)
+                    {
+                        phaseWorst = phaseMiss;
+                        phaseAt = hz;
+                    }
+
+                    if (hz < 50.0)
+                    {
+                        lowDelayWorst = std::max (lowDelayWorst, delayMiss);
+                    }
+                    else if (delayMiss > delayWorst)
+                    {
+                        delayWorst = delayMiss;
+                        delayAt = hz;
+                    }
+                }
+
+                // Below 50 Hz the sweep's window (0.68 s) cuts the slow ringing a little, as for the level (0.03 dB).
+                check (phaseWorst < 1.0 && delayWorst < 0.005 && lowDelayWorst < 0.04,
+                       "EQ: phase off the exact filters by at most " + juce::String (phaseWorst, 3) + " degrees (at "
+                           + juce::String (phaseAt, 0) + " Hz, 30 Hz to 15 kHz), group delay by " + juce::String (delayWorst, 4)
+                           + " ms (at " + juce::String (delayAt, 0) + " Hz) from 50 Hz to 15 kHz, by "
+                           + juce::String (lowDelayWorst, 4) + " ms from 30 to 50 Hz (expected below 1, 0.005 and 0.04); at 100 Hz "
+                           + juce::String (valueNear (eq48.responseHz, eq48.phaseDeg, 100.0), 1) + " degrees");
+
+                // The impulse response against the exact filters' one, band-limited the same way (their response held
+                // below 10 Hz, faded from 20 kHz to half the rate), with the same 0.68 s window's FFT size.
+                constexpr int order = 15;
+                constexpr int size = 1 << order;
+                const auto binHz = rate / size;
+                const auto lowBin = (int) std::ceil (10.0 / binHz), highBin = (int) std::floor (20000.0 / binHz);
+                std::vector<std::complex<float>> spectrum ((size_t) size), time ((size_t) size);
+
+                for (int k = 0; k <= size / 2; ++k)
+                {
+                    auto h = testFxEq (juce::jlimit (lowBin, highBin, k) * binHz, rate);
+
+                    if (k > highBin)
+                        h *= 0.5 + 0.5 * std::cos (juce::MathConstants<double>::pi * (k - highBin) / (size / 2 - highBin));
+
+                    spectrum[(size_t) k] = std::complex<float> (h);
+
+                    if (k > 0 && k < size / 2)
+                        spectrum[(size_t) (size - k)] = std::conj (spectrum[(size_t) k]);
+                }
+
+                juce::dsp::FFT fft (order);
+                fft.perform (spectrum.data(), time.data(), true);
+                double worst = 0.0, top = 0.0;
+
+                for (size_t i = 0; i < eq48.impulse.size(); ++i)
+                {
+                    const auto index = ((int) std::lround (eq48.impulseMs[i] * rate / 1000.0) + size) % size;
+                    worst = std::max (worst, std::abs (eq48.impulse[i] - time[(size_t) index].real()));
+                    top = std::max (top, std::abs ((double) time[(size_t) index].real()));
+                }
+
+                check (! eq48.impulse.empty() && worst < 0.01 * top,
+                       "EQ: impulse response (" + juce::String (eq48.impulseMs.front(), 0) + " to "
+                           + juce::String (eq48.impulseMs.back(), 1) + " ms) off the exact filters' by at most "
+                           + juce::String (100.0 * worst / std::max (top, 1e-30), 3) + "% of its peak (expected below 1%)");
+            }
+
+            {
+                // Where the phase wraps (+170 to -170 degrees), the graph leaves a gap instead of a line across it.
+                measure::Results wraps;
+                wraps.responseHz = { 100.0, 200.0, 400.0 };
+                wraps.phaseDeg = { 170.0, -170.0, -160.0 };
+                Plot plot;
+                plot.setSize (900, 450);
+                plots::phase (plot, wraps);
+                const auto image = plot.createComponentSnapshot (plot.getLocalBounds(), false, 1.0f);
+                const auto area = plot.plotArea();
+                const auto lineIn = [&] (double hz)
+                {
+                    for (auto y = (int) area.getY() + 1; y < (int) area.getBottom() - 1; ++y)
+                    {
+                        const auto c = image.getPixelAt (juce::roundToInt (plot.xFor (hz)), y);
+
+                        if (c.getRed() > 200 && c.getGreen() > 110 && c.getGreen() < 190 && c.getBlue() < 90)
+                            return true;
+                    }
+
+                    return false;
+                };
+
+                check (! lineIn (141.0) && lineIn (283.0),
+                       juce::String ("phase wrapping from +170 to -170 degrees leaves a gap (no line at 141 Hz: ")
+                           + (lineIn (141.0) ? "there is one" : "none") + "; the line goes on after it, at 283 Hz: "
+                           + (lineIn (283.0) ? "yes" : "no") + ")");
+            }
+
+            {
+                // A plugin that treats both sides alike: right = left, and the side is silent.
+                double difference = 0.0, loudestSide = -200.0;
+
+                for (size_t i = 0; i < eq48.responseHz.size() && i < eq48.rightDb.size(); ++i)
+                {
+                    difference = std::max (difference, std::abs (eq48.rightDb[i] - eq48.responseDb[i]));
+                    loudestSide = std::max (loudestSide, eq48.sideDb[i]);
+                }
+
+                check (eq48.stereoOut && ! eq48.rightDb.empty() && difference < 0.001 && loudestSide < -120.0
+                           && eq48.summary().contains ("mono out"),
+                       "EQ (both sides alike): right differs from left by at most " + juce::String (difference, 5)
+                           + " dB, the side at most " + juce::String (loudestSide, 1) + " dB; the numbers say \"mono out\"");
             }
 
             check (! eq48.clipsEnoughToSplit() && eq48.loudCompressionDb < 0.05 && eq48.eqChangeDb < 0.05,
@@ -1045,6 +1295,90 @@ int main (int argc, char* argv[])
                            + juce::String (eq48.model.responseRmsDb, 3) + " dB");
             }
 
+            std::cout << "A/B: EQ clip EQ (A) with EQ alone held as B\n";
+            {
+                ResultsView view;
+                view.setSize (1000, 500);
+                view.setResults (std::make_shared<const measure::Results> (split));
+                view.setHeld (std::make_shared<const measure::Results> (eq48));
+                auto& plot = view.getResponsePlot();
+                plot.setSize (900, 450);
+                view.setResults (std::make_shared<const measure::Results> (split));  // again, at this size
+
+                const Plot::Series* a = nullptr;
+                const Plot::Series* b = nullptr;
+
+                for (const auto& s : plot.series)
+                    (s.dashed ? b : a) = &s;
+
+                auto sameAsB = b != nullptr && b->points.size() == eq48.responseDb.size() && b->colour.getAlpha() < 200;
+
+                for (size_t i = 0; sameAsB && i < b->points.size(); ++i)
+                    sameAsB = b->points[i].y == eq48.responseDb[i];
+
+                const auto lo = std::min (*std::min_element (split.responseDb.begin(), split.responseDb.end()),
+                                          *std::min_element (eq48.responseDb.begin(), eq48.responseDb.end()));
+                const auto hi = std::max (*std::max_element (split.responseDb.begin(), split.responseDb.end()),
+                                          *std::max_element (eq48.responseDb.begin(), eq48.responseDb.end()));
+                check (plot.series.size() == 2 && a != nullptr && sameAsB && plot.yMin <= lo && plot.yMax >= hi
+                           && plot.note.contains ("B = Inspector Test FX"),
+                       "the response graph holds A (solid) and B (dashed, dimmer: alpha " + juce::String (b != nullptr ? b->colour.getAlpha() : 0)
+                           + ", B's own numbers), axes " + juce::String (plot.yMin, 0) + " to " + juce::String (plot.yMax, 0)
+                           + " dB hold both (" + juce::String (lo, 1) + " to " + juce::String (hi, 1) + ")");
+
+                // B's dimmer colour (half over the plot's background) where the axes put B's values; dashes have gaps,
+                // so look 6 pixels to each side. A's line must still be there too.
+                const auto image = plot.createComponentSnapshot (plot.getLocalBounds(), false, 1.0f);
+                const auto colourNear = [&image] (float x, float y, juce::Colour c, int across)
+                {
+                    for (int dx = -across; dx <= across; ++dx)
+                        for (int dy = -2; dy <= 2; ++dy)
+                        {
+                            const auto p = image.getPixelAt (juce::roundToInt (x) + dx, juce::roundToInt (y) + dy);
+
+                            if (std::abs (p.getRed() - c.getRed()) + std::abs (p.getGreen() - c.getGreen())
+                                    + std::abs (p.getBlue() - c.getBlue()) < 30)
+                                return true;
+                        }
+
+                    return false;
+                };
+
+                const auto dim = Plot::panel.interpolatedWith (juce::Colour (0xffff9933), 0.5f);
+                juce::String missed;
+
+                for (const auto hz : { 50.0, 100.0, 200.0, 500.0, 2000.0, 5000.0 })
+                {
+                    if (! colourNear (plot.xFor (hz), plot.yFor (responseAt (eq48, hz)), dim, 6))
+                        missed << " B at " << juce::String (hz, 0) << " Hz";
+
+                    if (! colourNear (plot.xFor (hz), plot.yFor (responseAt (split, hz)), juce::Colour (0xffff9933), 2))
+                        missed << " A at " << juce::String (hz, 0) << " Hz";
+                }
+
+                check (missed.isEmpty(), "both lines are drawn where the axes put them, 50 Hz to 5 kHz" + (missed.isEmpty() ? juce::String() : ": missing" + missed));
+
+                const auto text = view.getNumbersText();
+                check (text.contains ("B (held") && text.fromFirstOccurrenceOf ("B (held", false, false).contains (eq48.summary().upToFirstOccurrenceOf ("\n", false, false))
+                           && text.fromFirstOccurrenceOf ("B (held", false, false).contains ("Model:"),
+                       "the Numbers tab has B's numbers after A's");
+
+                view.setHeld (nullptr);
+                check (plot.series.size() == 1 && ! plot.series[0].dashed && ! plot.note.contains ("B ="),
+                       "Clear B: only A is left (" + juce::String ((int) plot.series.size()) + " line)");
+
+                // The axes widen on A's tick step when B goes beyond them (here a linear axis, both ways).
+                Plot wide, other;
+                wide.xMin = 0.0; wide.xMax = 10.0; wide.xTicks = { 0.0, 2.0, 4.0, 6.0, 8.0, 10.0 };
+                wide.yMin = 0.0; wide.yMax = 10.0; wide.yTicks = wide.xTicks;
+                other.xMin = -3.0; other.xMax = 5.0; other.yMin = 1.0; other.yMax = 13.0;
+                plots::overlay (wide, other, "test");
+                check (wide.xMin == -4.0 && wide.xMax == 10.0 && wide.yMin == 0.0 && wide.yMax == 14.0 && wide.yTicks.front() == 0.0
+                           && wide.yTicks.back() == 14.0 && wide.yTicks.size() == 8,
+                       "axes widen to hold B on A's 2-unit ticks: x " + juce::String (wide.xMin) + " to " + juce::String (wide.xMax)
+                           + ", y " + juce::String (wide.yMin) + " to " + juce::String (wide.yMax) + " (expected -4 to 10, 0 to 14)");
+            }
+
             std::cout << "Measure: memory\n";
             for (const auto* m : std::initializer_list<const measure::Results*> { &eq48, &clip })
                 check (! m->attackMs && ! m->releaseMs && ! m->recoveryMs && ! m->gateClosedAtDb
@@ -1052,6 +1386,88 @@ int main (int argc, char* argv[])
                        juce::String (m == &clip ? "Clip" : "EQ") + ": the step changes the gain at once ("
                            + juce::String (m->stepUpInstantDb, 2) + " dB) and it stays (" + juce::String (m->stepUpSettledDb, 2)
                            + " dB): no attack, release, change after loud, or gate");
+
+            std::cout << "Measure: aliasing sweep (a sine at 0 dBFS every 100 Hz)\n";
+            {
+                const auto& sweep = clip.aliasingSweep;
+                const auto at = [&sweep] (double hz)
+                {
+                    for (size_t i = 0; i < sweep.inHz.size(); ++i)
+                        if (std::abs (sweep.inHz[i] - hz) < 1.0)
+                            return i;
+
+                    return (size_t) 0;
+                };
+
+                // A tone whose period is a whole number of samples (48000 / 3000 = 16 ...) repeats exactly, so even a hard
+                // clip's aliases land on its own harmonics; 4600 and 5800 Hz do not repeat that way.
+                juce::String text;
+                auto dividesOk = true, othersOk = true;
+
+                for (const auto hz : { 3000.0, 4000.0, 4800.0, 6000.0 })
+                {
+                    const auto db = sweep.notHarmonicsDb[at (hz)];
+                    dividesOk = dividesOk && db < -80.0;
+                    text << juce::String (hz, 0) << " Hz " << juce::String (db, 1) << ", ";
+                }
+
+                for (const auto hz : { 4600.0, 5800.0 })
+                {
+                    const auto db = sweep.notHarmonicsDb[at (hz)];
+                    othersOk = othersOk && db > -40.0;
+                    text << juce::String (hz, 0) << " Hz " << juce::String (db, 1) << ", ";
+                }
+
+                check (sweep.inHz.size() == 200 && sweep.inHz.front() == 100.0 && sweep.inHz.back() == 20000.0 && dividesOk && othersOk,
+                       "Clip: " + juce::String ((int) sweep.inHz.size()) + " tones; not harmonics: " + text
+                           + "dB (expected below -80 where 48000 / f is whole, above -40 at 4600 and 5800)");
+
+                // At 4600 Hz, harmonic 11 (50.6 kHz) folds back to 48 - 50.6 = 2.6 kHz. Every alias of 4600 Hz lands on
+                // a multiple of 200 Hz (both divide by 200), so 2.7 kHz stays dark.
+                const auto& db = sweep.spectraDb[at (4600.0)];
+                const auto bin = [&sweep] (double hz) { return (size_t) std::lround (hz / sweep.binHz); };
+                const auto levelAround = [&] (double hz)
+                {
+                    auto loudest = -200.0f;
+
+                    for (auto b = bin (hz) - 2; b <= bin (hz) + 2; ++b)
+                        loudest = std::max (loudest, db[b]);
+
+                    return (double) loudest;
+                };
+
+                const auto alias = levelAround (2600.0), empty = levelAround (2700.0), itself = levelAround (4600.0);
+                check (alias > -40.0 && empty < -85.0 && itself > -1.5 && itself < 0.1,
+                       "Clip at 4600 Hz, against its own fundamental (" + juce::String (itself, 2)
+                           + " dB, between bins): the 11th harmonic folded back to 2600 Hz at " + juce::String (alias, 1)
+                           + " dB, 2700 Hz " + juce::String (empty, 1) + " dB (expected -1.5 to 0, above -40, below -85)");
+
+                auto worstLinear = -200.0;
+
+                for (const auto v : eq48.aliasingSweep.notHarmonicsDb)
+                    worstLinear = std::max (worstLinear, v);
+
+                check (! eq48.aliasingSweep.inHz.empty() && worstLinear < -80.0,
+                       "EQ alone (no clipping): not harmonics at most " + juce::String (worstLinear, 1)
+                           + " dB over the whole sweep (expected below -80)");
+
+                // The spectrogram: bright where (4600 Hz in, 2600 Hz out) is, dark at (4800 Hz in, 2600 Hz out), as the
+                // axes put them; and the axes on their own (half the rate at the top, 10 kHz in at its share of the width).
+                Plot plot;
+                plot.setSize (900, 450);
+                plots::aliasingMap (plot, clip);
+                const auto image = plot.createComponentSnapshot (plot.getLocalBounds(), false, 1.0f);
+                const auto brightness = [&image] (juce::Point<float> p)
+                { return image.getPixelAt (juce::roundToInt (p.x), juce::roundToInt (p.y)).getBrightness(); };
+                const auto bright = brightness ({ plot.xFor (4600.0), plot.yFor (2600.0) });
+                const auto dark = brightness ({ plot.xFor (4800.0), plot.yFor (2600.0) });
+                const auto area = plot.plotArea();
+                check (bright > 0.6f && dark < 0.3f && plot.yMax == 24000.0
+                           && std::abs (plot.xFor (10000.0) - (area.getX() + area.getWidth() * (float) ((10000.0 - 50.0) / (20050.0 - 50.0)))) < 0.01f,
+                       "the spectrogram: brightness " + juce::String (bright, 2) + " at 4600 Hz in / 2600 Hz out, "
+                           + juce::String (dark, 2) + " at 4800 / 2600 (expected above 0.6 and below 0.3); top "
+                           + juce::String (plot.yMax, 0) + " Hz (expected 24000)");
+            }
 
             std::cout << "Measure: intermodulation, aliasing, noise, harmonics by frequency\n";
             {
@@ -1252,6 +1668,62 @@ int main (int argc, char* argv[])
             setParameter (*testFx, "Noise", 0.0f);  // off
             play (inspector);
 
+            // Stereo: Test FX's right output 6 dB down. Left 1, right g = 10^(-6/20) = 0.50119: mid (1 + g) / 2
+            // (-2.492 dB), side (1 - g) / 2 (-12.062 dB).
+            setParameter (*testFx, "Right gain", 18.0f / 48.0f);  // -6 dB on -24..+24
+            play (inspector);
+            const auto wide = inspector.measureNow ({}, nullptr);
+            {
+                const auto worst = [&wide] (const std::vector<double>& db, double expected)
+                {
+                    double miss = 0.0;
+
+                    for (size_t i = 0; i < wide.responseHz.size() && i < db.size(); ++i)
+                        if (wide.responseHz[i] >= 20.0 && wide.responseHz[i] <= 15000.0)
+                            miss = std::max (miss, std::abs (db[i] - expected));
+
+                    return db.empty() ? 99.0 : miss;
+                };
+
+                const auto g = std::pow (10.0, -6.0 / 20.0);
+                const auto half = -6.0, mid = 20.0 * std::log10 ((1.0 + g) / 2.0), side = 20.0 * std::log10 ((1.0 - g) / 2.0);
+                const auto l = worst (wide.responseDb, 0.0), rr = worst (wide.rightDb, half), m = worst (wide.midDb, mid),
+                           sd = worst (wide.sideDb, side);
+                check (wide.stereoOut && l < 0.01 && rr < 0.01 && m < 0.01 && sd < 0.01,
+                       "Right gain -6 dB: left, right, mid, side off their exact 0, -6.000, " + juce::String (mid, 3) + ", "
+                           + juce::String (side, 3) + " dB by at most "
+                           + juce::String (l, 4) + ", " + juce::String (rr, 4) + ", " + juce::String (m, 4) + ", "
+                           + juce::String (sd, 4) + " dB, 20 Hz to 15 kHz (expected below 0.01 each)");
+            }
+
+            setParameter (*testFx, "Right gain", 0.5f);  // 0 dB
+            play (inspector);
+
+            // CPU: Test FX waits 200 us in every block. The time per block must grow by that much at every block size
+            // (against the same plugin without it, measured just before), and the share must be time / block time.
+            setParameter (*testFx, "Work", 200.0f / 5000.0f);
+            play (inspector);
+            const auto busy = inspector.measureNow ({}, nullptr);
+            setParameter (*testFx, "Work", 0.0f);
+            play (inspector);
+            {
+                juce::String text;
+                auto ok = busy.performance.size() == 5 && wide.performance.size() == 5;
+
+                for (size_t i = 0; ok && i < busy.performance.size(); ++i)
+                {
+                    const auto& b = busy.performance[i];
+                    const auto extra = b.medianUs - wide.performance[i].medianUs;
+                    const auto share = 100.0 * b.medianUs / (1e6 * b.blockSize / rate);
+                    ok = ok && b.blockSize == 32 << i && extra > 190.0 && extra < 240.0 && std::abs (b.percent - share) < 1e-9
+                         && b.worstUs >= b.medianUs;
+                    text << b.blockSize << ": +" << juce::String (extra, 1) << " us (" << juce::String (b.percent, 1) << "%)  ";
+                }
+
+                check (ok, "Work 200 us per block, blocks of 32 to 512: " + text
+                               + "(expected +190 to +240 us each, the share = median / block time, worst >= median)");
+            }
+
             std::cout << "Save report (into a temporary folder)\n";
             {
                 check (report::defaultParent().getFileName() == "Inspector reports" && ! report::defaultParent().isAChildOf (repo),
@@ -1271,11 +1743,14 @@ int main (int argc, char* argv[])
                                           "intermod.csv", "h2 h3 by frequency.png", "two tones 0 dBFS.png", "aliasing.png",
                                           "noise.png", "model.csv", "model levels.csv", "model curve.csv",
                                           "model curve.png", "model response.png", "model gain.png", "model thd.png",
+                                          "phase.csv", "impulse.csv", "phase.png", "group delay.png", "impulse.png",
+                                          "aliasing sweep.csv", "aliasing map.png", "aliasing by frequency.png",
+                                          "stereo.csv", "stereo left right.png", "stereo mid side.png", "cpu.csv", "cpu.png",
                                           customamp::presetFileName, customamp::irFileName })
                     if (folder.getChildFile (name).getSize() == 0)
                         missing.add (name);
 
-                check (error.isEmpty() && missing.isEmpty(), "writes all 35 files" + (missing.isEmpty() ? juce::String()
+                check (error.isEmpty() && missing.isEmpty(), "writes all 48 files" + (missing.isEmpty() ? juce::String()
                                                                                                          : ", missing: " + missing.joinIntoString (", "))
                                                                  + error);
 

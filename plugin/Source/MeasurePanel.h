@@ -5,8 +5,8 @@
 
 #include <juce_gui_basics/juce_gui_basics.h>
 
-// The Measure panel: sample rate, block size, Start / Cancel, the progress, the results (graphs and numbers), and
-// saving them as a report.
+// The Measure panel: sample rate, block size, Start / Cancel, the progress, the results (graphs and numbers), saving
+// them as a report, and A/B: "Hold as B" keeps these results, and the graphs draw them under the next ones.
 class MeasurePanel final : public juce::Component,
                            private juce::Timer
 {
@@ -21,11 +21,14 @@ private:
     void timerCallback() override;
     void startOrCancel();
     void saveReport();
+    void holdOrClear();
+    void updateHoldButton();
 
     InspectorProcessor& processor;
     juce::ComboBox rateBox, blockBox;
     juce::Label rateLabel { {}, "Sample rate" }, blockLabel { {}, "Block size" }, progressLabel;
-    juce::TextButton startButton { "Measure" }, saveButton { "Save report" }, showButton { "Show report" };
+    juce::TextButton startButton { "Measure" }, saveButton { "Save report" }, showButton { "Show report" },
+        holdButton { "Hold as B" };
     double progress = 0.0;
     juce::ProgressBar progressBar { progress };
     ResultsView resultsView;

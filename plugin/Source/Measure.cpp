@@ -34,11 +34,13 @@ public:
     {
     }
 
-    // The plugin's output (channel 1) for this input, the same length. The plugin is reset first.
+    // The plugin's output (channel 1) for this input, the same length. The plugin is reset first. Channel 2 is kept
+    // too (right(); channel 1 again for a plugin with one output).
     std::vector<float> play (const std::vector<float>& x)
     {
         plugin.reset();
         std::vector<float> y (x.size());
+        lastRight.assign (x.size(), 0.0f);
         const auto ins = plugin.getTotalNumInputChannels();
         const auto outs = plugin.getTotalNumOutputChannels();
 
@@ -61,6 +63,10 @@ public:
             if (outs > 0)
                 std::copy (work.getReadPointer (0), work.getReadPointer (0) + n, y.data() + start);
 
+            if (outs > 0)
+                std::copy (work.getReadPointer (outs > 1 ? 1 : 0), work.getReadPointer (outs > 1 ? 1 : 0) + n,
+                           lastRight.data() + start);
+
             done += n;
 
             if (progress != nullptr && ! progress (std::min (1.0, done / totalSamples)))
@@ -70,6 +76,41 @@ public:
         return y;
     }
 
+    const std::vector<float>& right() const  { return lastRight; }
+
+    // How long each processBlock takes (microseconds) on x in blocks of blockSize, after a reset.
+    std::vector<double> timeBlocks (const std::vector<float>& x, int blockSize)
+    {
+        plugin.reset();
+        std::vector<double> us;
+        const auto ins = plugin.getTotalNumInputChannels();
+
+        for (size_t start = 0; start + (size_t) blockSize <= x.size(); start += (size_t) blockSize)
+        {
+            juce::AudioBuffer<float> work (buffer.getArrayOfWritePointers(), buffer.getNumChannels(), blockSize);
+
+            for (int ch = 0; ch < work.getNumChannels(); ++ch)
+            {
+                if (ch < ins)
+                    work.copyFrom (ch, 0, x.data() + start, blockSize);
+                else
+                    work.clear (ch, 0, blockSize);
+            }
+
+            midi.clear();
+            const auto before = juce::Time::getHighResolutionTicks();
+            plugin.processBlock (work, midi);
+            const auto after = juce::Time::getHighResolutionTicks();
+            us.push_back (1e6 * juce::Time::highResolutionTicksToSeconds (after - before));
+            done += blockSize;
+
+            if (progress != nullptr && ! progress (std::min (1.0, done / totalSamples)))
+                throw Cancelled();
+        }
+
+        return us;
+    }
+
 private:
     juce::AudioProcessor& plugin;
     Settings settings;
@@ -77,6 +118,7 @@ private:
     double totalSamples, done = 0.0;
     juce::AudioBuffer<float> buffer;
     juce::MidiBuffer midi;
+    std::vector<float> lastRight;
 };
 
 // Silence before each signal, so the plugin starts from rest (some plugins ignore reset()).
@@ -223,6 +265,134 @@ double bandGain (const std::vector<std::complex<double>>& out, const std::vector
     return (1.0 - fraction) * at (k) + fraction * at (k + 1);
 }
 
+// out / in at a point as a complex number: the least-squares ratio over the bins of its band (sum of out x conj (in)
+// over sum of |in|^2); where the band holds fewer than 2 bins, read between the two nearest.
+std::complex<double> bandRatio (const std::vector<std::complex<double>>& out, const std::vector<std::complex<double>>& in,
+                                double hz, double binHz)
+{
+    const auto last = in.size() - 2;
+    const auto first = (size_t) std::ceil (hz / std::sqrt (pointStep) / binHz);
+    const auto end = std::min ((size_t) std::floor (hz * std::sqrt (pointStep) / binHz), last);
+
+    if (end >= first + 1)
+    {
+        std::complex<double> cross;
+        double inEnergy = 0.0;
+
+        for (auto b = first; b <= end; ++b)
+        {
+            cross += out[b] * std::conj (in[b]);
+            inEnergy += std::norm (in[b]);
+        }
+
+        return cross / std::max (inEnergy, 1e-60);
+    }
+
+    const auto position = hz / binHz;
+    const auto k = std::min ((size_t) position, last);
+    const auto fraction = position - (double) k;
+    return (1.0 - fraction) * out[k] / in[k] + fraction * out[k + 1] / in[k + 1];
+}
+
+// The phase, the group delay and the impulse response from the sweep's two parts (spectra of 2^order points; both
+// start the same time before their peaks, so out / in has the latency taken off). The impulse response: out / in
+// from lowHz to highHz, the value at lowHz held below it, and above highHz faded to 0 at half the rate (a raised
+// cosine), so it rings a little like any band-limited pulse.
+void phaseAndImpulse (const std::vector<std::complex<double>>& out, const std::vector<std::complex<double>>& in,
+                      double binHz, double lowHz, double highHz, int order, double rate, Results& r)
+{
+    r.phaseDeg.clear();
+    r.groupDelayMs.clear();
+    const auto last = in.size() - 2;
+
+    for (const auto hz : r.responseHz)
+    {
+        r.phaseDeg.push_back (std::arg (bandRatio (out, in, hz, binHz)) * 180.0 / juce::MathConstants<double>::pi);
+
+        // Group delay = - d phase / d omega: the phase's turn across the point's own band, added up bin by bin (each
+        // step is small, so it never wraps). Two neighbouring points' phases are too close in Hz at the low end: a
+        // 0.06 degree error there was a 0.06 ms error in the delay (one bin: 0.05). Where the band is narrower than 4
+        // bins, the turn over 4 bins around the point, read between bins (whole bins drew steps).
+        const auto centre = hz / binHz;
+        const auto half = centre * (std::sqrt (pointStep) - 1.0);
+
+        if (half < 2.0)
+        {
+            const auto at = [&] (double position)
+            {
+                const auto k = std::min ((size_t) position, last);
+                const auto t = position - (double) k;
+                return (1.0 - t) * out[k] / in[k] + t * out[k + 1] / in[k + 1];
+            };
+
+            r.groupDelayMs.push_back (-1000.0 * std::arg (at (centre + 2.0) / at (std::max (0.0, centre - 2.0)))
+                                      / (twoPi * 4.0 * binHz));
+            continue;
+        }
+
+        const auto lo = std::min ((size_t) std::floor (centre - half), last);
+        const auto hi = std::min (std::max (lo + 1, (size_t) std::ceil (centre + half)), last + 1);
+        auto turn = 0.0;
+
+        for (auto b = lo; b < hi; ++b)
+            turn += std::arg ((out[b + 1] / in[b + 1]) / (out[b] / in[b]));
+
+        r.groupDelayMs.push_back (-1000.0 * turn / (twoPi * (double) (hi - lo) * binHz));
+    }
+
+    const auto size = (size_t) 1 << order;
+    const auto lowBin = (size_t) std::ceil (lowHz / binHz), highBin = (size_t) std::floor (highHz / binHz);
+    std::vector<std::complex<float>> spectrum (size), time (size);
+
+    for (size_t k = 0; k <= size / 2; ++k)
+    {
+        const auto at = std::clamp (k, lowBin, highBin);
+        auto h = out[at] / in[at];
+
+        if (k > highBin)
+            h *= 0.5 + 0.5 * std::cos (juce::MathConstants<double>::pi * (double) (k - highBin) / (double) (size / 2 - highBin));
+
+        spectrum[k] = std::complex<float> (h);
+
+        if (k > 0 && k < size / 2)
+            spectrum[size - k] = std::conj (spectrum[k]);
+    }
+
+    juce::dsp::FFT fft (order);
+    fft.perform (spectrum.data(), time.data(), true);
+
+    // Shown up to where 99.9% of its energy (after the latency) has come out: at least 5 ms, at most 300 ms.
+    double total = 0.0, sum = 0.0;
+
+    for (size_t i = 0; i < size / 2; ++i)
+        total += std::norm (time[i]);
+
+    auto end = size / 2;
+
+    for (size_t i = 0; i < size / 2; ++i)
+    {
+        sum += std::norm (time[i]);
+
+        if (sum >= 0.999 * total)
+        {
+            end = i;
+            break;
+        }
+    }
+
+    end = juce::jlimit ((size_t) std::lround (0.005 * rate), (size_t) std::lround (0.3 * rate), end);
+    const auto before = (size_t) std::lround (0.002 * rate);
+    r.impulseMs.clear();
+    r.impulse.clear();
+
+    for (size_t i = 0; i < before + end; ++i)
+    {
+        const auto index = (i + size - before) % size;
+        r.impulseMs.push_back (1000.0 * ((double) i - (double) before) / rate);
+        r.impulse.push_back (time[index].real());
+    }
+}
+
 // Farina's method: the sweep x, played through the plugin, convolved with the inverse filter f (x backwards, with
 // its low end turned down 6 dB per octave) gives the impulse response. The linear part comes at the latency; each
 // harmonic's part comes earlier (H2 by L ln 2 seconds, H3 by L ln 3...), so a window after the linear peak leaves
@@ -276,15 +446,17 @@ std::vector<double> measureResponse (Player& player, const Settings& s, int late
     const auto pre = length / 4;
     const auto peakIn = lead + n - 1;
     std::vector<float> partIn (length), partOut (length);
-
-    for (size_t i = 0; i < length; ++i)
+    const auto windowAt = [length] (size_t i)
     {
         const auto edge = length / 8;
         const auto fromEnd = std::min (i, length - 1 - i);
-        const auto w = fromEnd >= edge ? 1.0
-                                       : 0.5 - 0.5 * std::cos (juce::MathConstants<double>::pi * (double) fromEnd / (double) edge);
-        partIn[i] = (float) (w * irIn[peakIn - pre + i]);
-        partOut[i] = (float) (w * irOut[peakIn + (size_t) latency - pre + i]);
+        return fromEnd >= edge ? 1.0 : 0.5 - 0.5 * std::cos (juce::MathConstants<double>::pi * (double) fromEnd / (double) edge);
+    };
+
+    for (size_t i = 0; i < length; ++i)
+    {
+        partIn[i] = (float) (windowAt (i) * irIn[peakIn - pre + i]);
+        partOut[i] = (float) (windowAt (i) * irOut[peakIn + (size_t) latency - pre + i]);
     }
 
     const auto spectrumIn = complexSpectrum (partIn, order);
@@ -298,6 +470,38 @@ std::vector<double> measureResponse (Player& player, const Settings& s, int late
     {
         r.responseHz.push_back (hz);
         db.push_back (analysis::toDb (bandGain (spectrumOut, spectrumIn, hz, binHz)));
+    }
+
+    if (levelDb == -40.0)
+    {
+        phaseAndImpulse (spectrumOut, spectrumIn, binHz, f1, f2, order, rate, r);
+
+        // The right channel through the same window; mid and side from the two spectra.
+        const auto irRight = convolve (player.right(), inverse);
+        std::vector<float> partRight (length);
+
+        for (size_t i = 0; i < length; ++i)
+            partRight[i] = (float) (windowAt (i) * irRight[peakIn + (size_t) latency - pre + i]);
+
+        const auto spectrumRight = complexSpectrum (partRight, order);
+        std::vector<std::complex<double>> mid (spectrumRight.size()), side (spectrumRight.size());
+
+        for (size_t k = 0; k < mid.size(); ++k)
+        {
+            mid[k] = 0.5 * (spectrumOut[k] + spectrumRight[k]);
+            side[k] = 0.5 * (spectrumOut[k] - spectrumRight[k]);
+        }
+
+        r.rightDb.clear();
+        r.midDb.clear();
+        r.sideDb.clear();
+
+        for (const auto hz : r.responseHz)
+        {
+            r.rightDb.push_back (analysis::toDb (bandGain (spectrumRight, spectrumIn, hz, binHz)));
+            r.midDb.push_back (analysis::toDb (bandGain (mid, spectrumIn, hz, binHz)));
+            r.sideDb.push_back (analysis::toDb (bandGain (side, spectrumIn, hz, binHz)));
+        }
     }
 
     // The harmonics' parts: harmonic k is the sweep L ln k seconds early. Shorter windows (about 0.17 s) keep the
@@ -860,6 +1064,30 @@ void measureIntermod (Player& player, const Settings& s, int latency, Results& r
     }
 }
 
+// Everything in the output from 20 Hz to topHz that is not within 5 bins of a harmonic of hz (as power: / noise
+// bandwidth), dB against the fundamental; and the strongest such bin.
+double notHarmonicsDb (const analysis::Spectrum& out, double hz, double topHz, double fundamental, size_t& strongest)
+{
+    double power = 0.0;
+    strongest = 0;
+
+    for (size_t b = 0; b < out.amplitude.size(); ++b)
+    {
+        const auto at = (double) b * out.binHz;
+        const auto nearest = std::max (1.0, std::round (at / hz)) * hz;
+
+        if (at < 20.0 || at > topHz || std::abs (at - nearest) <= 5.0 * out.binHz)
+            continue;
+
+        power += (double) out.amplitude[b] * out.amplitude[b];
+
+        if (strongest == 0 || out.amplitude[b] > out.amplitude[strongest])
+            strongest = b;
+    }
+
+    return 10.0 * std::log10 (std::max (power / out.noiseBandwidthBins, 1e-60) / (fundamental * fundamental));
+}
+
 void measureAliasing (Player& player, const Settings& s, int latency, Results& r)
 {
     const auto rate = s.sampleRate;
@@ -872,29 +1100,34 @@ void measureAliasing (Player& player, const Settings& s, int latency, Results& r
     const auto y = player.play (x);
     const auto out = outputSpectrum (x, y, latency, n, rate);
     const auto fundamental = std::max (analysis::sineAmplitude (out, aliasingHz), 1e-30);
-
-    // Every bin from 20 Hz to 20 kHz that is not within 5 bins of a harmonic (as power: / noise bandwidth).
-    double power = 0.0;
     size_t strongest = 0;
 
-    for (size_t b = 0; b < out.amplitude.size(); ++b)
-    {
-        const auto hz = (double) b * out.binHz;
-        const auto nearest = std::max (1.0, std::round (hz / aliasingHz)) * aliasingHz;
-
-        if (hz < 20.0 || hz > topHz || std::abs (hz - nearest) <= 5.0 * out.binHz)
-            continue;
-
-        power += (double) out.amplitude[b] * out.amplitude[b];
-
-        if (strongest == 0 || out.amplitude[b] > out.amplitude[strongest])
-            strongest = b;
-    }
-
-    r.aliasingDb = 10.0 * std::log10 (std::max (power / out.noiseBandwidthBins, 1e-60) / (fundamental * fundamental));
+    r.aliasingDb = notHarmonicsDb (out, aliasingHz, topHz, fundamental, strongest);
     r.aliasingPeakHz = (double) strongest * out.binHz;
     r.aliasingPeakDb = analysis::toDb (analysis::sineAmplitude (out, r.aliasingPeakHz) / fundamental);
     r.aliasingSpectrum = spectrumLine (out, topHz);
+
+    // The sweep: shorter tones (0.15 s, the last 4096 or so samples analysed), one at each step.
+    const auto shortN = (size_t) 1 << nextPowerOfTwoOrder ((size_t) (0.085 * rate));
+    auto& sweep = r.aliasingSweep;
+    sweep = {};
+
+    for (auto hz = aliasingSweepStepHz; hz <= topHz + 1e-9; hz += aliasingSweepStepHz)
+    {
+        auto tone = sine (hz, 1.0, 0.15, rate, lead);
+        tone.resize (tone.size() + (size_t) latency, 0.0f);
+        const auto toneOut = outputSpectrum (tone, player.play (tone), latency, shortN, rate);
+        const auto toneFundamental = std::max (analysis::sineAmplitude (toneOut, hz), 1e-30);
+        std::vector<float> db (toneOut.amplitude.size());
+
+        for (size_t b = 0; b < db.size(); ++b)
+            db[b] = (float) std::max (analysis::toDb (toneOut.amplitude[b] / toneFundamental), -200.0);
+
+        sweep.inHz.push_back (hz);
+        sweep.notHarmonicsDb.push_back (notHarmonicsDb (toneOut, hz, topHz, toneFundamental, strongest));
+        sweep.spectraDb.push_back (std::move (db));
+        sweep.binHz = toneOut.binHz;
+    }
 }
 
 void measureNoise (Player& player, const Settings& s, int latency, Results& r)
@@ -963,6 +1196,30 @@ void measureCurve (Player& player, const Settings& s, int latency, Results& r)
     }
 }
 
+void measurePerformance (Player& player, const Settings& s, Results& r)
+{
+    const auto x = sine (1000.0, gainFor (-20.0), 1.0, s.sampleRate, 0);
+    r.performance.clear();
+
+    for (auto size = 32; size <= s.blockSize; size *= 2)
+    {
+        auto us = player.timeBlocks (x, size);
+
+        // The first tenth warms up (caches, memory the plugin touches for the first time): left out.
+        us.erase (us.begin(), us.begin() + (std::ptrdiff_t) (us.size() / 10));
+        std::sort (us.begin(), us.end());
+
+        Results::Performance p;
+        p.blockSize = size;
+        p.medianUs = us.empty() ? 0.0 : us[us.size() / 2];
+        p.worstUs = us.empty() ? 0.0 : us.back();
+        const auto blockUs = 1e6 * size / s.sampleRate;
+        p.percent = 100.0 * p.medianUs / blockUs;
+        p.worstPercent = 100.0 * p.worstUs / blockUs;
+        r.performance.push_back (p);
+    }
+}
+
 juce::String dbText (double db, int decimals = 1)
 {
     return (db > 0.0 ? "+" : "") + juce::String (db, decimals);
@@ -993,6 +1250,7 @@ Results run (juce::AudioProcessor& plugin, const Settings& settings, const std::
 {
     Results r;
     r.pluginName = plugin.getName();
+    r.stereoOut = plugin.getTotalNumOutputChannels() > 1;
     r.settings = settings;
     r.when = juce::Time::getCurrentTime();
 
@@ -1008,6 +1266,9 @@ Results run (juce::AudioProcessor& plugin, const Settings& settings, const std::
                      + (double) (gateLevels().size() + gateHalvings) * (leadSeconds + 0.3 + latencySeconds)
                      + (double) intermodLevelsDb.size() * (leadSeconds + 0.4 + latencySeconds)  // intermod
                      + (leadSeconds + 1.0 + latencySeconds) + (leadSeconds + 2.5 + latencySeconds)  // aliasing, noise
+                     + std::floor (std::min (20000.0, 0.45 * settings.sampleRate) / aliasingSweepStepHz)
+                           * (leadSeconds + 0.15 + latencySeconds)                         // aliasing sweep
+                     + std::max (0.0, std::log2 (settings.blockSize / 16.0))                   // CPU, 1 s per size
                      + (leadSeconds + 0.5 + latencySeconds);
     Player player (plugin, settings, progress, total);
 
@@ -1034,6 +1295,7 @@ Results run (juce::AudioProcessor& plugin, const Settings& settings, const std::
         measureAliasing (player, settings, r.measuredLatency, r);
         measureNoise (player, settings, r.measuredLatency, r);
         measureCurve (player, settings, r.measuredLatency, r);
+        measurePerformance (player, settings, r);
         r.model = model::fit (r);
     }
     catch (const Cancelled&)
@@ -1078,6 +1340,21 @@ juce::String Results::summary() const
             s << dbText (valueAt (responseHz, level.db, hz), 2).paddedLeft (' ', 11);
 
         s << "\n";
+    }
+
+    if (! stereoOut)
+        s << "\nStereo: one output channel (mono).\n";
+    else
+    {
+        auto difference = 0.0, sideAt1k = valueAt (responseHz, sideDb, 1000.0) - valueAt (responseHz, midDb, 1000.0);
+
+        for (size_t i = 0; i < responseHz.size() && i < rightDb.size(); ++i)
+            if (responseHz[i] >= 20.0 && responseHz[i] <= 20000.0)
+                difference = std::max (difference, std::abs (rightDb[i] - responseDb[i]));
+
+        s << "\nStereo (the same signal into both inputs): right differs from left by at most " << juce::String (difference, 2)
+          << " dB (20 Hz to 20 kHz); at 1 kHz side is " << (sideAt1k < -150.0 ? juce::String ("silent") : juce::String (-sideAt1k, 1) + " dB below mid")
+          << (difference < 0.01 && sideAt1k < -100.0 ? " (mono out: both sides the same)" : juce::String()) << "\n";
     }
 
     s << "\nWhere is the EQ? From -40 to " << dbText (responseLevelsDb.back(), 0) << " dBFS the gain drops by "
@@ -1187,6 +1464,17 @@ juce::String Results::summary() const
                          + "% of the output peak): filters before or after the clipping, or a memory effect"
                    : juce::String ("a line (gap ") + juce::String (100.0 * loopWidth, 2) + "% of the output peak)")
       << "\n";
+
+    if (! performance.empty())
+    {
+        s << "\nCPU on this PC (a 1 kHz tone; time per processBlock; 100% = it takes all the time the block lasts):\n"
+          << "  block   median us   worst us   median %   worst %\n";
+
+        for (const auto& p : performance)
+            s << juce::String (p.blockSize).paddedLeft (' ', 7) << juce::String (p.medianUs, 1).paddedLeft (' ', 12)
+              << juce::String (p.worstUs, 1).paddedLeft (' ', 11) << juce::String (p.percent, 2).paddedLeft (' ', 11)
+              << juce::String (p.worstPercent, 2).paddedLeft (' ', 10) << "\n";
+    }
 
     if (! model.found)
         return s;

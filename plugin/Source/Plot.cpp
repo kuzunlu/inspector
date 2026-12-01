@@ -23,6 +23,8 @@ void Plot::clear()
     yTicks.clear();
     xTickText = yTickText = nullptr;
     series.clear();
+    image = {};
+    barWidth = 0.0;
     logX = false;
 }
 
@@ -52,6 +54,14 @@ void Plot::paint (juce::Graphics& g)
     const auto area = plotArea();
     g.setColour (panel);
     g.fillRect (area);
+
+    if (image.isValid())
+    {
+        // Each pixel a sharp block: no blurring between the columns (one per tone).
+        g.setImageResamplingQuality (juce::Graphics::lowResamplingQuality);
+        g.drawImage (image, area);
+    }
+
     g.setFont (11.0f);
 
     for (const auto x : xTicks)
@@ -95,7 +105,8 @@ void Plot::paint (juce::Graphics& g)
 
             if (s.bars)
             {
-                const auto width = std::max (4.0f, area.getWidth() / (float) std::max<size_t> (12, xTicks.size() * 2));
+                const auto width = barWidth > 0.0 ? xFor (xMin + barWidth) - xFor (xMin)
+                                                  : std::max (4.0f, area.getWidth() / (float) std::max<size_t> (12, xTicks.size() * 2));
 
                 for (const auto& p : s.points)
                 {
@@ -112,6 +123,12 @@ void Plot::paint (juce::Graphics& g)
 
             for (const auto& p : s.points)
             {
+                if (! std::isfinite (p.y))  // a gap: the line starts again at the next point
+                {
+                    started = false;
+                    continue;
+                }
+
                 const juce::Point<float> point (xFor (p.x), yFor (p.y));
 
                 if (started)

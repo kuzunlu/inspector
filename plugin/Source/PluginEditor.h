@@ -45,7 +45,7 @@ private:
     MeasurePanel measurePanel { processor };
 
     // 980: wide enough for every results tab's name.
-    static constexpr int barHeight = 36, liveHeight = 276, measureHeight = 420, minimumWidth = 980;
+    static constexpr int barHeight = 36, liveHeight = 276, measureHeight = 420, minimumWidth = 1200;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (InspectorEditor)
 };

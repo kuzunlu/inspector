@@ -51,6 +51,15 @@ LiveView::LiveView (InspectorProcessor& p)
             processor.generator.levelDb = level.getValue();
     };
 
+    view.addItem ("Spectrum", 1);
+    view.addItem ("Scope", 2);
+    view.setSelectedId (processor.liveScope ? 2 : 1, juce::dontSendNotification);
+    view.onChange = [this]
+    {
+        processor.liveScope = view.getSelectedId() == 2;
+        repaint();
+    };
+
     loadFileButton.onClick = [this] { chooseFile(); };
     fileName.setText (generator.getFile().getFileName(), juce::dontSendNotification);
 
@@ -59,6 +68,7 @@ LiveView::LiveView (InspectorProcessor& p)
         addChildComponent (c);
 
     source.setVisible (true);
+    addAndMakeVisible (view);
     sourceChanged();
 }
 
@@ -124,6 +134,8 @@ void LiveView::resized()
 {
     // Left to right, only what this source uses: no gaps.
     auto row = getLocalBounds().removeFromTop (controlsHeight).reduced (6, 4);
+    view.setBounds (row.removeFromRight (110));
+    row.removeFromRight (6);
     source.setBounds (row.removeFromLeft (220));
 
     for (const auto& [component, width] : { std::pair<juce::Component*, int> { &loadFileButton, 100 }, { &frequency, 170 },
@@ -173,7 +185,7 @@ void LiveView::update()
     if (! processor.liveTap.read (in, out, samples))
         return;
 
-    const auto rate = processor.getSampleRate() > 0.0 ? processor.getSampleRate() : 48000.0;
+    rate = processor.getSampleRate() > 0.0 ? processor.getSampleRate() : 48000.0;
     frame = analyse (in, out, rate);
     repaint();
 }
@@ -183,13 +195,125 @@ void LiveView::paint (juce::Graphics& g)
     g.fillAll (juce::Colour (0xff1e1e1e));
     auto area = getLocalBounds().withTrimmedTop (controlsHeight).toFloat().reduced (6.0f, 0.0f).withTrimmedBottom (6.0f);
     const auto curve = area.removeFromLeft (area.getHeight());
-    area.removeFromLeft (6.0f);
     const auto levels = area.removeFromRight (170.0f);
-    area.removeFromRight (6.0f);
 
     paintCurve (g, curve);
-    paintSpectrum (g, area);
+
+    if (processor.liveScope)
+        paintScope (g, middleArea());
+    else
+        paintSpectrum (g, middleArea());
+
     paintLevels (g, levels);
+}
+
+juce::Rectangle<float> LiveView::middleArea() const
+{
+    auto area = getLocalBounds().withTrimmedTop (controlsHeight).toFloat().reduced (6.0f, 0.0f).withTrimmedBottom (6.0f);
+    area.removeFromLeft (area.getHeight() + 6.0f);
+    area.removeFromRight (170.0f + 6.0f);
+    return area;
+}
+
+juce::Rectangle<float> LiveView::scopeBox() const
+{
+    return middleArea().reduced (6.0f, 0.0f).withTrimmedTop (22.0f).withTrimmedBottom (16.0f);
+}
+
+int LiveView::scopeWindow (double sampleRate, Kind kind, double hz)
+{
+    const auto usesTone = kind == Kind::sine || kind == Kind::twoTones || kind == Kind::ramp || kind == Kind::bursts;
+    const auto seconds = usesTone ? juce::jlimit (0.002, 0.04, 3.0 / hz) : 0.02;
+    return (int) std::lround (seconds * sampleRate);
+}
+
+int LiveView::scopeStart (const std::vector<float>& in, double peak, int window)
+{
+    auto armed = false;
+
+    for (int i = 1; i + window <= (int) in.size(); ++i)
+    {
+        armed = armed || in[(size_t) i - 1] < -0.1 * peak;
+
+        if (armed && in[(size_t) i - 1] < 0.0f && in[(size_t) i] >= 0.0f)
+            return i;
+    }
+
+    return 0;
+}
+
+juce::Point<float> LiveView::scopePoint (juce::Rectangle<float> box, int i, int window, double value, double peak)
+{
+    return { box.getX() + box.getWidth() * (float) i / (float) std::max (1, window - 1),
+             box.getCentreY() - (float) (value / std::max (peak, quiet)) * box.getHeight() * 0.45f };
+}
+
+// Input (grey) and output (orange) over time, from the input's rising zero crossing, each scaled to its own peak:
+// the shapes and the timing are compared (the levels are on the right). Lined up by the latency, like the curve.
+void LiveView::paintScope (juce::Graphics& g, juce::Rectangle<float> whole) const
+{
+    g.setColour (panelColour);
+    g.fillRect (whole);
+    g.setColour (textColour);
+    g.setFont (juce::FontOptions (12.0f, juce::Font::bold));
+    g.drawText ("Scope, each to its own peak", whole.reduced (6.0f, 3.0f).removeFromTop (16.0f), juce::Justification::centredLeft);
+
+    const auto box = scopeBox();
+    const auto window = scopeWindow (rate, processor.generator.kind.load(), processor.generator.hz.load());
+    const auto ms = 1000.0 * (window - 1) / rate;
+    const auto step = ms > 20.0 ? 5.0 : (ms > 8.0 ? 2.0 : (ms > 4.0 ? 1.0 : 0.5));
+
+    g.setFont (11.0f);
+
+    for (auto t = 0.0; t <= ms + 1e-9; t += step)
+    {
+        const auto x = box.getX() + box.getWidth() * (float) (t / ms);
+        g.setColour (gridColour);
+        g.drawVerticalLine ((int) x, box.getY(), box.getBottom());
+        g.setColour (textColour.withAlpha (0.7f));
+        g.drawText (juce::String (t, step < 1.0 ? 1 : 0) + (t == 0.0 ? " ms" : ""),
+                    juce::Rectangle<float> (x - 20.0f, box.getBottom() + 1.0f, 40.0f, 14.0f), juce::Justification::centred);
+    }
+
+    g.setColour (gridColour);
+
+    for (const auto v : { -1.0, 0.0, 1.0 })
+        g.drawHorizontalLine ((int) scopePoint (box, 0, window, v, 1.0).y, box.getX(), box.getRight());
+
+    if (frame.inPeak < quiet || (int) frame.in.size() < window)
+    {
+        g.setColour (textColour);
+        g.drawText ("No input", box, juce::Justification::centred);
+        return;
+    }
+
+    const auto start = scopeStart (frame.in, frame.inPeak, window);
+
+    for (const auto* wave : { &frame.in, &frame.out })
+    {
+        const auto peak = wave == &frame.in ? frame.inPeak : frame.outPeak;
+        juce::Path path;
+
+        for (int i = 0; i < window; ++i)
+        {
+            const auto point = scopePoint (box, i, window, (*wave)[(size_t) (start + i)], peak);
+
+            if (i == 0)
+                path.startNewSubPath (point);
+            else
+                path.lineTo (point);
+        }
+
+        g.setColour (wave == &frame.in ? inColour : outColour);
+        g.strokePath (path, juce::PathStrokeType (1.4f));
+    }
+
+    g.setFont (12.0f);
+    const auto legend = whole.reduced (6.0f, 3.0f).removeFromTop (16.0f);
+    g.setColour (outColour);
+    g.drawText ("output", legend, juce::Justification::centredRight);
+    g.setColour (inColour);
+    g.drawText ("input", legend.withTrimmedRight (52.0f), juce::Justification::centredRight);
 }
 
 // Each input sample against the output sample it became. Both axes are scaled to their own peak, so the shape fills

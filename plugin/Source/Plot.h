@@ -13,7 +13,7 @@ public:
     {
         juce::String name;
         juce::Colour colour;
-        std::vector<juce::Point<double>> points;
+        std::vector<juce::Point<double>> points;  // a y that is not a number (NaN) leaves a gap in a line
         bool bars = false;  // bars from the bottom up to each point, instead of a line through them
         bool dashed = false;
     };
@@ -24,6 +24,8 @@ public:
     std::vector<double> xTicks, yTicks;
     std::function<juce::String (double)> xTickText, yTickText;
     std::vector<Series> series;
+    juce::Image image;  // drawn under the grid and the lines, stretched over the whole plot area (a spectrogram)
+    double barWidth = 0.0;  // in x units (a linear x axis); 0: worked out from the number of ticks
 
     void clear();
 

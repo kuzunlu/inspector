@@ -1,6 +1,7 @@
 #include "ResultsView.h"
 
 #include <cmath>
+#include <limits>
 
 namespace
 {
@@ -90,6 +91,165 @@ void response (Plot& p, const measure::Results& r)
     p.title = "Small-signal response (-40 dBFS sweep)";
     responseAxes (p, r, { &r.responseDb });
     p.series.push_back (curveSeries ({}, juce::Colour (0xffff9933), r.responseHz, r.responseDb));
+}
+
+juce::String latencyText (const measure::Results& r)
+{
+    return "after the latency of " + juce::String (r.measuredLatency) + " samples ("
+         + juce::String (1000.0 * r.measuredLatency / r.settings.sampleRate, 2) + " ms)";
+}
+
+void phase (Plot& p, const measure::Results& r)
+{
+    p.clear();
+    p.title = "Phase (-40 dBFS sweep)";
+    responseAxes (p, r, {});
+    p.yLabel = "degrees";
+    p.yMin = -180.0;
+    p.yMax = 180.0;
+    p.yTicks = ticksBetween (-180.0, 180.0, 90.0);
+    p.yTickText = [] (double v) { return (v > 0.0 ? "+" : "") + juce::String (juce::roundToInt (v)); };
+
+    // Where it wraps from -180 to +180 (or back), a gap instead of a line across the whole graph.
+    Plot::Series s { {}, juce::Colour (0xffff9933), {}, false };
+
+    for (size_t i = 0; i < r.responseHz.size() && i < r.phaseDeg.size(); ++i)
+    {
+        if (i > 0 && std::abs (r.phaseDeg[i] - r.phaseDeg[i - 1]) > 180.0)
+            s.points.push_back ({ r.responseHz[i], std::numeric_limits<double>::quiet_NaN() });
+
+        s.points.push_back ({ r.responseHz[i], r.phaseDeg[i] });
+    }
+
+    p.series.push_back (std::move (s));
+    p.note = latencyText (r);
+}
+
+void groupDelay (Plot& p, const measure::Results& r)
+{
+    p.clear();
+    p.title = "Group delay (-40 dBFS sweep): how late each frequency comes out";
+    responseAxes (p, r, {});
+    p.yLabel = "ms";
+
+    // The range of the line from 30 Hz up (the lowest points ring with the sweep's own start).
+    auto lo = 0.0, hi = 0.0;
+
+    for (size_t i = 0; i < r.responseHz.size() && i < r.groupDelayMs.size(); ++i)
+        if (r.responseHz[i] >= 30.0)
+        {
+            lo = std::min (lo, r.groupDelayMs[i]);
+            hi = std::max (hi, r.groupDelayMs[i]);
+        }
+
+    const auto step = hi - lo > 10.0 ? 2.0 : (hi - lo > 2.0 ? 0.5 : 0.1);
+    niceRange (lo, hi, step, 4.0 * step);
+    p.yMin = lo;
+    p.yMax = hi;
+    p.yTicks = ticksBetween (lo, hi, step);
+    p.yTickText = [step] (double v) { return juce::String (v, step < 1.0 ? 1 : 0); };
+    p.series.push_back (curveSeries ({}, juce::Colour (0xffff9933), r.responseHz, r.groupDelayMs));
+    p.note = latencyText (r) + "; below about 40 Hz the sweep's 0.68 s window makes it wobble";
+}
+
+void impulse (Plot& p, const measure::Results& r)
+{
+    p.clear();
+    p.title = "Impulse response (-40 dBFS sweep, the linear part)";
+    p.xLabel = "ms";
+    p.xMin = r.impulseMs.empty() ? -2.0 : r.impulseMs.front();
+    p.xMax = r.impulseMs.empty() ? 5.0 : r.impulseMs.back();
+    const auto xStep = p.xMax > 100.0 ? 20.0 : (p.xMax > 20.0 ? 5.0 : 1.0);
+    p.xTicks = ticksBetween (p.xMin, p.xMax, xStep);
+    p.xTickText = [] (double v) { return juce::String (juce::roundToInt (v)); };
+
+    auto top = 1e-9;
+
+    for (const auto v : r.impulse)
+        top = std::max (top, std::abs (v));
+
+    p.yMin = -1.1 * top;
+    p.yMax = 1.1 * top;
+    p.yTicks = { -top, -top / 2.0, 0.0, top / 2.0, top };
+    p.yTickText = [] (double v) { return juce::String (v, std::abs (v) >= 1.0 ? 2 : 3); };
+    p.series.push_back (curveSeries ({}, juce::Colour (0xffff9933), r.impulseMs, r.impulse));
+    p.note = "0 ms = " + latencyText (r).fromFirstOccurrenceOf ("after ", false, false) + "; 10 Hz to 20 kHz, so it rings a little";
+}
+
+void stereo (Plot& p, const measure::Results& r, bool midSide)
+{
+    p.clear();
+    const auto& a = midSide ? r.midDb : r.responseDb;
+    const auto& b = midSide ? r.sideDb : r.rightDb;
+    p.title = midSide ? "Mid (L + R) / 2 and side (L - R) / 2 (-40 dBFS sweep)" : "Left and right (-40 dBFS sweep)";
+    responseAxes (p, r, { &a, &b });
+
+    // Below the axis (a silent side is -200 dB): drawn along the bottom.
+    const auto clamped = [&p] (std::vector<double> db)
+    {
+        for (auto& v : db)
+            v = std::max (v, p.yMin);
+
+        return db;
+    };
+
+    p.series.push_back (curveSeries (midSide ? "mid" : "left", juce::Colour (0xffff9933), r.responseHz, clamped (a)));
+    p.series.push_back (curveSeries (midSide ? "side" : "right", juce::Colour (0xff4da3ff), r.responseHz, clamped (b)));
+
+    if (! r.stereoOut)
+    {
+        p.note = "one output channel: mono";
+    }
+    else
+    {
+        auto difference = 0.0;
+
+        for (size_t i = 0; i < r.responseHz.size() && i < r.rightDb.size(); ++i)
+            difference = std::max (difference, std::abs (r.rightDb[i] - r.responseDb[i]));
+
+        p.note = difference < 0.01 ? juce::String ("right = left: mono out (the side is silent)")
+                                   : "right differs from left by up to " + juce::String (difference, 2) + " dB";
+    }
+}
+
+void cpu (Plot& p, const measure::Results& r)
+{
+    p.clear();
+    p.title = "CPU on this PC: time per block against the block's own time";
+    p.xLabel = "block size (samples)";
+    p.yLabel = "% of real time";
+    p.xMin = r.performance.empty() ? 4.5 : std::log2 ((double) r.performance.front().blockSize) - 0.5;
+    p.xMax = r.performance.empty() ? 12.5 : std::log2 ((double) r.performance.back().blockSize) + 0.5;
+    p.barWidth = 0.3;
+    auto top = 1.0;
+
+    for (const auto& c : r.performance)
+        top = std::max (top, c.worstPercent * 1.15);
+
+    auto lo = 0.0;
+    const auto step = top > 50.0 ? 20.0 : (top > 10.0 ? 5.0 : (top > 4.0 ? 1.0 : 0.5));
+    niceRange (lo, top, step, step);
+    p.yMin = 0.0;
+    p.yMax = top;
+    p.yTicks = ticksBetween (0.0, top, step);
+    p.yTickText = [step] (double v) { return juce::String (v, step < 1.0 ? 1 : 0) + "%"; };
+
+    Plot::Series median { "median", juce::Colour (0xffff9933), {}, true };
+    Plot::Series worst { "worst", juce::Colour (0xff4da3ff), {}, true };
+
+    for (const auto& c : r.performance)
+    {
+        const auto x = std::log2 ((double) c.blockSize);
+        p.xTicks.push_back (x);
+        median.points.push_back ({ x - 0.15, c.percent });
+        worst.points.push_back ({ x + 0.15, c.worstPercent });
+    }
+
+    p.xTickText = [] (double x) { return juce::String (juce::roundToInt (std::pow (2.0, x))); };
+    p.series.push_back (std::move (median));
+    p.series.push_back (std::move (worst));
+    p.note = r.performance.empty() ? juce::String ("not measured (block size below 32)")
+                                   : "measured offline, with nothing else running in Inspector; a DAW adds its own load";
 }
 
 void levels (Plot& p, const measure::Results& r)
@@ -283,6 +443,46 @@ void curve (Plot& p, const measure::Results& r)
         s.points.push_back ({ r.curveIn[i], r.curveOut[i] });
 
     p.series.push_back (std::move (s));
+}
+
+void overlay (Plot& a, const Plot& b, const juce::String& label)
+{
+    std::vector<Plot::Series> under;
+
+    for (auto s : b.series)
+    {
+        s.name = {};
+        s.colour = s.colour.withMultipliedAlpha (0.5f);
+
+        if (s.bars)
+            for (auto& point : s.points)
+                point.x += 0.3;  // beside A's bar
+        else
+            s.dashed = true;
+
+        under.push_back (std::move (s));
+    }
+
+    a.series.insert (a.series.begin(), under.begin(), under.end());
+
+    // Wider axes where B goes beyond A, on A's tick step.
+    const auto widen = [] (double& lo, double& hi, std::vector<double>& ticks, double otherLo, double otherHi)
+    {
+        if (otherLo >= lo - 1e-9 && otherHi <= hi + 1e-9)
+            return;
+
+        const auto step = ticks.size() > 1 ? ticks[1] - ticks[0] : (hi - lo) / 4.0;
+        lo = std::min (lo, std::floor (otherLo / step) * step);
+        hi = std::max (hi, std::ceil (otherHi / step) * step);
+        ticks = ticksBetween (lo, hi, step);
+    };
+
+    widen (a.yMin, a.yMax, a.yTicks, b.yMin, b.yMax);
+
+    if (! a.logX)
+        widen (a.xMin, a.xMax, a.xTicks, b.xMin, b.xMax);
+
+    a.note << (a.note.isEmpty() ? "" : "   |   ") << "dimmer, dashed: B = " << label;
 }
 
 void modelCurve (Plot& p, const measure::Results& r)
@@ -531,8 +731,84 @@ void harmonicsByFrequency (Plot& p, const measure::Results& r, double levelDb)
     p.note = "aliasing leaks in, more at high Hz (Test FX clip: -57 dB at 1k, -30 dB at 5k)";
 }
 
+juce::Colour aliasingColour (double db)
+{
+    // Squared, so the many quiet products stay dim and the strong lines stand out (-60 dB is a quarter of the way).
+    const auto t = (float) std::pow (juce::jlimit (0.0, 1.0, (db + 120.0) / 120.0), 2.0);
+    return t < 0.5f ? Plot::panel.interpolatedWith (juce::Colour (0xffff9933), t * 2.0f)
+                    : juce::Colour (0xffff9933).interpolatedWith (juce::Colour (0xffffeedd), t * 2.0f - 1.0f);
+}
+
+void aliasingMap (Plot& p, const measure::Results& r)
+{
+    p.clear();
+    const auto& a = r.aliasingSweep;
+    p.title = "Aliasing sweep: a sine at 0 dBFS at each input frequency, and what comes out";
+    p.xLabel = "input Hz";
+    p.yLabel = "output Hz";
+    const auto half = measure::aliasingSweepStepHz / 2.0;
+    p.xMin = a.inHz.empty() ? 0.0 : a.inHz.front() - half;
+    p.xMax = a.inHz.empty() ? 20000.0 : a.inHz.back() + half;
+    p.yMin = 0.0;
+    p.yMax = a.spectraDb.empty() ? 24000.0 : a.binHz * (double) (a.spectraDb.front().size() - 1);
+    p.xTicks = ticksBetween (2000.0, p.xMax, 2000.0);
+    p.yTicks = ticksBetween (0.0, p.yMax, 4000.0);
+    p.xTickText = p.yTickText = [] (double v) { return juce::String (juce::roundToInt (v / 1000.0)) + "k"; };
+    p.note = "harmonics: straight lines from the corner; aliases: lines that bounce back down from "
+           + juce::String (p.yMax / 1000.0, 1) + " kHz (half the rate); dark: below -120 dB";
+
+    if (a.spectraDb.empty())
+        return;
+
+    // One column per tone; each row the loudest bin in its stretch of output frequencies.
+    const auto rows = 300;
+    p.image = juce::Image (juce::Image::RGB, (int) a.spectraDb.size(), rows, false);
+
+    for (int x = 0; x < (int) a.spectraDb.size(); ++x)
+    {
+        const auto& db = a.spectraDb[(size_t) x];
+
+        for (int y = 0; y < rows; ++y)
+        {
+            const auto from = (size_t) ((double) (rows - 1 - y) / rows * (double) (db.size() - 1));
+            const auto to = std::max (from, (size_t) ((double) (rows - y) / rows * (double) (db.size() - 1)));
+            auto loudest = -200.0f;
+
+            for (auto b = from; b <= to; ++b)
+                loudest = std::max (loudest, db[b]);
+
+            p.image.setPixelAt (x, y, aliasingColour (loudest));
+        }
+    }
+}
+
+void aliasingByFrequency (Plot& p, const measure::Results& r)
+{
+    p.clear();
+    const auto& a = r.aliasingSweep;
+    p.title = "Aliasing sweep: everything that is not a harmonic, by input frequency (0 dBFS)";
+    p.xLabel = "input Hz";
+    p.yLabel = "dB against the fundamental";
+    p.xMin = 0.0;
+    p.xMax = a.inHz.empty() ? 20000.0 : a.inHz.back();
+    p.xTicks = ticksBetween (0.0, p.xMax, 2000.0);
+    p.xTickText = [] (double v) { return juce::String (juce::roundToInt (v / 1000.0)) + "k"; };
+    p.yMin = -120.0;
+    p.yMax = 0.0;
+    p.yTicks = ticksBetween (-120.0, 0.0, 20.0);
+    p.yTickText = dbText;
+    p.series.push_back (curveSeries ({}, juce::Colour (0xffff9933), a.inHz, a.notHarmonicsDb));
+    p.note = "a tone that divides the sample rate exactly puts its aliases on its own harmonics, so it can dip";
+}
+
 void spectrum (Plot& p, const measure::Results& r, int choice)
 {
+    if (choice == 5)
+        return aliasingMap (p, r);
+
+    if (choice == 6)
+        return aliasingByFrequency (p, r);
+
     p.clear();
     p.yLabel = "dBFS";
     p.xLabel = "Hz";
@@ -614,8 +890,21 @@ ResultsView::ResultsView()
 
     spectrumChoice.addItem ("5 kHz at 0 dBFS (aliasing)", 4);
     spectrumChoice.addItem ("Silence (noise floor)", 5);
+    spectrumChoice.addItem ("Aliasing sweep (spectrogram)", 6);
+    spectrumChoice.addItem ("Aliasing sweep: not harmonics", 7);
     spectrumChoice.setSelectedId (3, juce::dontSendNotification);
     spectrumChoice.onChange = [this] { showSpectrum(); };
+
+    stereoChoice.addItem ("Left and right", 1);
+    stereoChoice.addItem ("Mid and side", 2);
+    stereoChoice.setSelectedId (1, juce::dontSendNotification);
+    stereoChoice.onChange = [this] { showStereo(); };
+
+    phaseChoice.addItem ("Phase", 1);
+    phaseChoice.addItem ("Group delay", 2);
+    phaseChoice.addItem ("Impulse response", 3);
+    phaseChoice.setSelectedId (1, juce::dontSendNotification);
+    phaseChoice.onChange = [this] { showPhase(); };
 
     modelChoice.addItem ("The clipping curve", 1);
     modelChoice.addItem ("Response at each level", 2);
@@ -624,10 +913,18 @@ ResultsView::ResultsView()
     modelChoice.setSelectedId (1, juce::dontSendNotification);
     modelChoice.onChange = [this] { showModel(); };
 
-    for (auto* tab : { &byFrequencyTab, &spectrumTab, &modelTab })
+    for (auto* tab : { &byFrequencyTab, &spectrumTab, &modelTab, &phaseTab, &stereoTab })
     {
-        auto* box = tab == &byFrequencyTab ? &byFrequencyLevel : tab == &spectrumTab ? &spectrumChoice : &modelChoice;
-        auto* plot = tab == &byFrequencyTab ? &byFrequencyPlot : tab == &spectrumTab ? &spectrumPlot : &modelPlot;
+        auto* box = tab == &byFrequencyTab ? &byFrequencyLevel
+                  : tab == &spectrumTab    ? &spectrumChoice
+                  : tab == &modelTab       ? &modelChoice
+                  : tab == &phaseTab       ? &phaseChoice
+                                           : &stereoChoice;
+        auto* plot = tab == &byFrequencyTab ? &byFrequencyPlot
+                   : tab == &spectrumTab    ? &spectrumPlot
+                   : tab == &modelTab       ? &modelPlot
+                   : tab == &phaseTab       ? &phasePlot
+                                            : &stereoPlot;
         tab->addAndMakeVisible (*box);
         tab->addAndMakeVisible (*plot);
         tab->onResize = [tab, box, plot]
@@ -664,6 +961,9 @@ ResultsView::ResultsView()
 
     const auto tabColour = juce::Colour (0xff2d2d2d);
     tabs.addTab ("Response", tabColour, &responsePlot, false);
+    tabs.addTab ("Phase", tabColour, &phaseTab, false);
+    tabs.addTab ("Stereo", tabColour, &stereoTab, false);
+    tabs.addTab ("CPU", tabColour, &cpuPlot, false);
     tabs.addTab ("Levels", tabColour, &levelsPlot, false);
     tabs.addTab ("EQ split", tabColour, &eqSplitPlot, false);
     tabs.addTab ("Gain", tabColour, &gainPlot, false);
@@ -696,20 +996,12 @@ void ResultsView::setResults (std::shared_ptr<const measure::Results> newResults
     if (results == nullptr)
         return;
 
-    numbers.setText (results->summary());
-
     if (results->error.isNotEmpty() || results->cancelled)
     {
+        numbers.setText (results->summary());
         tabs.setCurrentTabIndex (numbersTab);
         return;
     }
-
-    plots::response (responsePlot, *results);
-    plots::levels (levelsPlot, *results);
-    plots::eqSplit (eqSplitPlot, *results);
-    plots::gain (gainPlot, *results);
-    plots::thd (thdPlot, *results);
-    plots::curve (curvePlot, *results);
 
     harmonicsHz.clear (juce::dontSendNotification);
     harmonicsLevel.clear (juce::dontSendNotification);
@@ -722,22 +1014,66 @@ void ResultsView::setResults (std::shared_ptr<const measure::Results> newResults
 
     harmonicsHz.setSelectedId (1000, juce::dontSendNotification);
     harmonicsLevel.setSelectedId (1000, juce::dontSendNotification);  // 0 dBFS
+    redraw();
+
+    if (tabs.getCurrentTabIndex() == numbersTab)
+        tabs.setCurrentTabIndex (0);
+}
+
+void ResultsView::setHeld (std::shared_ptr<const measure::Results> newHeld)
+{
+    held = std::move (newHeld);
+
+    if (held != nullptr && (held->error.isNotEmpty() || held->cancelled))
+        held = nullptr;
+
+    if (results != nullptr && results->error.isEmpty() && ! results->cancelled)
+        redraw();
+}
+
+void ResultsView::redraw()
+{
+    auto text = results->summary();
+
+    if (held != nullptr)
+        text << "\n\n==================== B (held; dimmer and dashed in the graphs) ====================\n\n"
+             << held->summary();
+
+    numbers.setText (text);
+    fill (responsePlot, plots::response);
+    fill (cpuPlot, plots::cpu);
+    fill (levelsPlot, plots::levels);
+    fill (eqSplitPlot, plots::eqSplit);
+    fill (gainPlot, plots::gain);
+    fill (thdPlot, plots::thd);
+    fill (curvePlot, plots::curve);
     showHarmonics();
     showMemory();
     showByFrequency();
     showSpectrum();
     showModel();
-
-    if (tabs.getCurrentTabIndex() == numbersTab)
-        tabs.setCurrentTabIndex (0);
-
+    showPhase();
+    showStereo();
     repaint();
+}
+
+void ResultsView::fill (Plot& plot, const std::function<void (Plot&, const measure::Results&)>& draw)
+{
+    draw (plot, *results);
+
+    if (held != nullptr)
+    {
+        Plot b;
+        draw (b, *held);
+        plots::overlay (plot, b, held->pluginName + " " + held->when.formatted ("%H:%M:%S"));
+    }
 }
 
 void ResultsView::showHarmonics()
 {
     if (results != nullptr)
-        plots::harmonics (harmonicsPlot, *results, harmonicsHz.getSelectedId(), harmonicsLevel.getSelectedId() - 1000);
+        fill (harmonicsPlot, [this] (Plot& p, const measure::Results& r)
+              { plots::harmonics (p, r, harmonicsHz.getSelectedId(), harmonicsLevel.getSelectedId() - 1000); });
 
     harmonicsPlot.repaint();
 }
@@ -747,11 +1083,11 @@ void ResultsView::showMemory()
     if (results != nullptr)
     {
         if (memoryChoice.getSelectedId() == 1)
-            plots::steps (memoryPlot, *results);
+            fill (memoryPlot, plots::steps);
         else if (memoryChoice.getSelectedId() == 2)
-            plots::afterLoud (memoryPlot, *results);
+            fill (memoryPlot, plots::afterLoud);
         else
-            plots::gate (memoryPlot, *results);
+            fill (memoryPlot, plots::gate);
     }
 
     memoryPlot.repaint();
@@ -760,7 +1096,8 @@ void ResultsView::showMemory()
 void ResultsView::showByFrequency()
 {
     if (results != nullptr)
-        plots::harmonicsByFrequency (byFrequencyPlot, *results, byFrequencyLevel.getSelectedId() - 1000);
+        fill (byFrequencyPlot, [this] (Plot& p, const measure::Results& r)
+              { plots::harmonicsByFrequency (p, r, byFrequencyLevel.getSelectedId() - 1000); });
 
     byFrequencyPlot.repaint();
 }
@@ -768,9 +1105,33 @@ void ResultsView::showByFrequency()
 void ResultsView::showSpectrum()
 {
     if (results != nullptr)
-        plots::spectrum (spectrumPlot, *results, spectrumChoice.getSelectedId() - 1);
+        fill (spectrumPlot, [this] (Plot& p, const measure::Results& r)
+              { plots::spectrum (p, r, spectrumChoice.getSelectedId() - 1); });
 
     spectrumPlot.repaint();
+}
+
+void ResultsView::showStereo()
+{
+    if (results != nullptr)
+        fill (stereoPlot, [this] (Plot& p, const measure::Results& r) { plots::stereo (p, r, stereoChoice.getSelectedId() == 2); });
+
+    stereoPlot.repaint();
+}
+
+void ResultsView::showPhase()
+{
+    if (results != nullptr)
+    {
+        if (phaseChoice.getSelectedId() == 1)
+            fill (phasePlot, plots::phase);
+        else if (phaseChoice.getSelectedId() == 2)
+            fill (phasePlot, plots::groupDelay);
+        else
+            fill (phasePlot, plots::impulse);
+    }
+
+    phasePlot.repaint();
 }
 
 void ResultsView::showModel()
@@ -778,13 +1139,13 @@ void ResultsView::showModel()
     if (results != nullptr)
     {
         if (modelChoice.getSelectedId() == 1)
-            plots::modelCurve (modelPlot, *results);
+            fill (modelPlot, plots::modelCurve);
         else if (modelChoice.getSelectedId() == 2)
-            plots::modelResponse (modelPlot, *results);
+            fill (modelPlot, plots::modelResponse);
         else if (modelChoice.getSelectedId() == 3)
-            plots::modelGain (modelPlot, *results);
+            fill (modelPlot, plots::modelGain);
         else
-            plots::modelThd (modelPlot, *results);
+            fill (modelPlot, plots::modelThd);
     }
 
     modelPlot.repaint();

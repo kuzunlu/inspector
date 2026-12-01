@@ -2,8 +2,9 @@
 // what Inspector must find. The audio goes: mode -> gain -> delay (reported as latency, unless switched off).
 // Modes: Gain (nothing more), EQ (1st-order high-pass at 200 Hz, then a +6 dB peak at 1 kHz, Q 1),
 // Clip (clip (4 x input) at +-0.5, no oversampling), EQ clip EQ (that EQ, then that clip, then a 2nd-order low-pass
-// at 3 kHz, Q 0.7071). Noise adds white noise of a known RMS at the end. The defaults leave the audio exactly
-// unchanged.
+// at 3 kHz, Q 0.7071). Noise adds white noise of a known RMS at the end. Right gain changes only the right output
+// (after Gain), so Inspector's stereo view has something to find. Work waits (busy, like real processing) a set time
+// in every block, for Inspector's CPU meter. The defaults leave the audio exactly unchanged.
 // Modes with memory, all from the power over the last 1 ms (one period of 1 kHz: no ripple for the checks' tones):
 //   Compressor: threshold -23 dB RMS, ratio 4; the gain reduction (dB) moves with 10 ms when it grows (attack) and
 //               200 ms when it shrinks (release).
@@ -74,6 +75,11 @@ public:
         addParameter (noiseDb = new juce::AudioParameterFloat (juce::ParameterID { "noise_db", 1 }, "Noise",
                                                                juce::NormalisableRange<float> (-140.0f, -40.0f), -140.0f,
                                                                juce::AudioParameterFloatAttributes().withLabel ("dB RMS (-140 = off)")));
+        addParameter (rightGainDb = new juce::AudioParameterFloat (juce::ParameterID { "right_gain_db", 1 }, "Right gain",
+                                                                   juce::NormalisableRange<float> (-24.0f, 24.0f), 0.0f,
+                                                                   juce::AudioParameterFloatAttributes().withLabel ("dB")));
+        addParameter (workUs = new juce::AudioParameterInt (juce::ParameterID { "work_us", 1 }, "Work", 0, 5000, 0,
+                                                            juce::AudioParameterIntAttributes().withLabel ("us per block")));
     }
 
     // The latency changes only here, like in many real plugins (a DAW calls this again after a change).
@@ -144,6 +150,15 @@ public:
     // 0 dB is exactly 1.0f, so the default changes nothing.
     void processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer&) override
     {
+        if (const auto us = workUs->get(); us > 0)
+        {
+            const auto end = juce::Time::getHighResolutionTicks() + juce::Time::secondsToHighResolutionTicks (us / 1e6);
+
+            while (juce::Time::getHighResolutionTicks() < end)
+            {
+            }
+        }
+
         const auto channels = std::min (buffer.getNumChannels(), 2);
         const auto n = buffer.getNumSamples();
 
@@ -180,6 +195,9 @@ public:
         }
 
         buffer.applyGain (juce::Decibels::decibelsToGain (gainDb->get()));
+
+        if (channels > 1)
+            buffer.applyGain (1, 0, n, juce::Decibels::decibelsToGain (rightGainDb->get()));
 
         // White noise of this RMS (even between -a and a has RMS a / sqrt 3), the same every time after reset().
         if (noiseDb->get() > -139.9f)
@@ -290,6 +308,8 @@ private:
     juce::AudioParameterChoice* mode = nullptr;
     juce::AudioParameterBool* reportLatency = nullptr;
     juce::AudioParameterFloat* noiseDb = nullptr;
+    juce::AudioParameterFloat* rightGainDb = nullptr;
+    juce::AudioParameterInt* workUs = nullptr;
     juce::Random random;
 
     int delaySamples = 0;

@@ -26,6 +26,7 @@ MeasurePanel::MeasurePanel (InspectorProcessor& p)
     startButton.onClick = [this] { startOrCancel(); };
     saveButton.onClick = [this] { saveReport(); };
     showButton.onClick = [this] { lastReport.revealToUser(); };
+    holdButton.onClick = [this] { holdOrClear(); };
     saveButton.setEnabled (false);
     showButton.setEnabled (false);
     progressLabel.setJustificationType (juce::Justification::topLeft);
@@ -37,12 +38,15 @@ MeasurePanel::MeasurePanel (InspectorProcessor& p)
                          + report::defaultParent().getFullPathName() + "\n(outside any project, on purpose).");
 
     for (auto* c : std::initializer_list<juce::Component*> { &rateLabel, &rateBox, &blockLabel, &blockBox, &startButton,
-                                                              &progressLabel, &saveButton, &showButton, &resultsView })
+                                                              &progressLabel, &holdButton, &saveButton, &showButton,
+                                                              &resultsView })
         addAndMakeVisible (c);
 
     addChildComponent (progressBar);  // only while measuring
 
-    timerCallback();  // show results that are already there (the window was closed and opened again)
+    resultsView.setHeld (processor.held);
+    timerCallback();
+    updateHoldButton();  // show results that are already there (the window was closed and opened again)
 }
 
 void MeasurePanel::paint (juce::Graphics& g)
@@ -71,6 +75,8 @@ void MeasurePanel::resized()
     showButton.setBounds (left.removeFromBottom (28));
     left.removeFromBottom (6);
     saveButton.setBounds (left.removeFromBottom (28));
+    left.removeFromBottom (12);
+    holdButton.setBounds (left.removeFromBottom (28));
 }
 
 void MeasurePanel::visibilityChanged()
@@ -110,6 +116,20 @@ void MeasurePanel::saveReport()
     progressLabel.setText (error.isEmpty() ? "Saved: " + folder.getFileName() : error, juce::dontSendNotification);
 }
 
+void MeasurePanel::holdOrClear()
+{
+    processor.held = processor.held == nullptr ? shownResults : nullptr;
+    resultsView.setHeld (processor.held);
+    updateHoldButton();
+}
+
+void MeasurePanel::updateHoldButton()
+{
+    holdButton.setButtonText (processor.held == nullptr ? "Hold as B" : "Clear B");
+    holdButton.setEnabled (processor.held != nullptr
+                           || (shownResults != nullptr && shownResults->error.isEmpty() && ! shownResults->cancelled));
+}
+
 void MeasurePanel::timerCallback()
 {
     const auto busy = processor.isMeasuring();
@@ -130,6 +150,7 @@ void MeasurePanel::timerCallback()
         shownResults = results;
         resultsView.setResults (results);
         saveButton.setEnabled (results->error.isEmpty() && ! results->cancelled);
+        updateHoldButton();
         progressLabel.setText (results->cancelled ? juce::String ("Cancelled")
                                                   : "Done: " + results->pluginName + " at "
                                                         + juce::String (results->settings.sampleRate / 1000.0, 1) + " kHz",

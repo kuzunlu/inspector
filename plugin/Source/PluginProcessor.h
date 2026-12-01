@@ -63,6 +63,7 @@ public:
     // What the window shows under the plugin (kept while the window is closed).
     enum class Panel { none, live, measure };
     Panel panel = Panel::live;
+    bool liveScope = false;  // live mode's middle graph: the scope instead of the spectrum
 
     // Measuring. ---------------------------------------------------------------
     // Message thread: measures the loaded plugin on a background thread. Live audio is silent until it is done.
@@ -73,6 +74,7 @@ public:
     double getMeasureProgress() const                          { return measureProgress.load(); }
     std::shared_ptr<const measure::Results> getResults() const;
     measure::Settings measureSettings;                         // what the window last chose
+    std::shared_ptr<const measure::Results> held;               // A/B: results kept to compare with (message thread)
 
     // Message thread: measures now, on this thread, and keeps the results (the checks use it). Live audio is silent
     // meanwhile; afterwards the plugin is prepared for it again.

@@ -41,11 +41,11 @@ the project.
 - `plugin/Source/`: Inspector (one target, VST3 + Standalone). Company "Kursat", manufacturer code "Kurs",
   plugin code "Insp" (never change it). `PluginProcessor` (hosting, state), `PluginEditor` (window), `LiveTap`
   (ring buffer: audio thread writes input before and output after the plugin, channel 1 only, lined up by the
-  plugin's latency), `LiveView` (curve, spectra, levels), `Analysis` (spectrum, sine level, peak, RMS; no GUI),
+  plugin's latency), `LiveView` (curve, spectra or scope, levels), `Analysis` (spectrum, sine level, peak, RMS; no GUI),
   `Measure` (the offline measurements; no GUI), `Model` (the fit after measuring: EQ before -> clipping curve -> EQ
   after, and its error; no GUI), `CustomAmp` (the model as a custom-amp preset + IR, saved with the report; no GUI),
   `MeasurePanel` (Measure's settings, progress, results, Save report),
-  `ResultsView` (tabs: Response, Levels, EQ split, Gain, THD, Harmonics, H2/H3, Spectra, Curve, Memory, Model,
+  `ResultsView` (tabs: Response, Phase, Levels, EQ split, Gain, THD, Harmonics, H2/H3, Spectra, Curve, Memory, Model,
   Numbers; `plots::` fills a graph from results),
   `Plot` (a simple graph: grid, labels, lines (solid or dashed) or bars), `Report` (saves report.txt, CSVs and PNGs),
   `SignalGenerator` (live mode's test signals: on the audio thread, before the tap and the plugin, it replaces
@@ -59,7 +59,9 @@ the project.
   Compressor (threshold -23 dB RMS, 4:1, gain reduction in dB moves with 10 ms up / 200 ms down), Gate (open above
   -60 dB RMS, gain moves with 1 ms), Bias shift (tanh (4 x + b) - tanh (b); b goes toward -0.5 x RMS with 20 ms
   growing / 100 ms shrinking). The checks set the mode by name (setMode): a choice reaches the plugin as
-  index / (choices - 1), so adding a mode moves every value. Gain -24..+24 dB. Latency: a plain delay, 0..4800 samples, taking
+  index / (choices - 1), so adding a mode moves every value. Gain -24..+24 dB. Right gain -24..+24 dB: only the
+  right output, after Gain (-6 dB is x 0.50119, not 0.5: the expected mid and side come from that). Work 0..5000 us:
+  busy-waits that long at the start of every block (Inspector's CPU meter reads +200.0 to +200.4 us for 200). Latency: a plain delay, 0..4800 samples, taking
   effect at prepareToPlay; "Report latency" off hides it (to check the click). reset() clears filters and delay.
   The defaults leave the audio exactly unchanged.
   A VST3 parameter set from the host reaches the plugin with the next processed block, not before prepareToPlay.
@@ -116,6 +118,38 @@ projects. It may be used as a manual "real world" test, never in check.bat (the 
    the app and a better UI (done), release.ps1 (done: v0.1.0), the user tries the app on a real plugin (not yet),
    Part 4 done (2026-12-01): the Wiener-Hammerstein fit with its error in dB (`Model`, tab Model, model CSVs and
    PNGs). Part 5 done (2026-12-01): the model as a custom-amp preset (to A/B it), saved with every report.
+9. Plugin Doctor's features, one by one (the user, 2026-12-01: "try to match all parts"), each with its own look:
+   A/B overlay (done: "Hold as B" keeps the results in the processor; every graph is drawn from A, then from B into
+   a spare Plot, whose lines go under A's dimmer (alpha 0.5) and dashed, bars beside A's; axes widen on A's tick
+   step; Numbers shows B's numbers after A's), phase / group delay / impulse response (done: tab Phase, from the
+   -40 dBFS sweep; phase.csv, impulse.csv), oscilloscope (done: Live mode's View box picks Spectrum or Scope;
+   the scope starts at the input's rising zero crossing after it went below -10% of its peak, shows 3 periods of
+   the generator's tone (2 to 40 ms; 20 ms for the guitar or a file), input grey and output orange, each over its
+   own peak, lined up by the latency like the curve), aliasing sweep (done: a sine at 0 dBFS every 100 Hz from
+   100 Hz to 20 kHz, 0.15 s each; on the Spectra tab a spectrogram (Plot's image, one column per tone, colour
+   squared so the strong lines stand out: plain levels drowned the 3rd harmonic's V in weak products) and "not
+   harmonics" by frequency; aliasing sweep.csv), stereo (done: tab Stereo, from the -40 dBFS sweep with the same
+   signal into both inputs: left, right, mid (L + R) / 2, side (L - R) / 2; the numbers say "mono out" when right =
+   left; stereo.csv), CPU (done: tab CPU; every processBlock of a 1 kHz tone timed, 1 s at each block size from 32
+   to the measuring one (the plugin is prepared for that; bigger needs a bigger block size chosen), the first tenth
+   left out, median and worst; cpu.csv). All six parts done.
+   Aliasing sweep checks use an exact fact: a tone whose period is a whole number of samples (48000 / 4800 = 10)
+   repeats exactly, so even a hard clip's aliases land on its own harmonics (Clip: -87.5 dB at 4800, -126.8 at
+   3000), while 4600 Hz reads -15 dB and its 11th harmonic folds to exactly 2600 Hz (-23.8 dB; 2700 Hz -121.5).
+
+## Phase, group delay, impulse response: what was learned
+
+- The sweep's two parts start the same time before their peaks (out at the latency), so out / in has the latency
+  taken off. Phase per point = the angle of the least-squares ratio over its band (sum out x conj (in) / sum |in|^2).
+  EQ: within 0.064 degrees of the exact filters (JUCE's getPhaseForFrequency), 30 Hz to 15 kHz.
+- **Group delay is a slope, so it shows every small phase error.** Between neighbouring points it was 0.06 ms off
+  at 190 Hz (points 2.7 Hz apart). Now: the turn across the point's own band added up bin by bin, and where the band
+  is under 4 bins wide, the turn over 4 bins read between bins (whole bins drew steps). Within 0.0037 ms from 50 Hz,
+  0.016 ms from 30 to 50 Hz; below about 40 Hz it wobbles (the 0.68 s window), and the graph says so.
+- Impulse response: out / in per bin, held below 10 Hz, faded (raised cosine) from 20 kHz to half the rate, inverse
+  FFT; shown from -2 ms to where 99.9% of the energy is out (5 to 300 ms). Matches the exact filters' impulse,
+  band-limited the same way, to 0.000% of the peak.
+- Plot: a NaN y leaves a gap in a line; the phase graph puts one where it wraps from +180 to -180.
 
 ## Measuring: what was learned (keep these rules)
 
@@ -220,6 +254,9 @@ projects. It may be used as a manual "real world" test, never in check.bat (the 
   clip point, where the fitted high-pass's 223 Hz against the true 200 Hz drives a little less).
 
 ## Drawing: what was learned
+
+- The window is at least 1200 px wide (or as wide as the hosted plugin's own window): with 15 results tabs, at 980 px
+  JUCE squeezed their names ("Respons", "Number").
 
 - **juce::Path::isEmpty() is true for a path that only has its start point.** "if (path.isEmpty()) start else
   lineTo" starts a new path at every point and draws nothing. Use a `started` flag. (This hid the live spectrum

@@ -57,6 +57,28 @@ juce::String save (const measure::Results& r, const juce::File& folder)
     for (size_t i = 0; i < r.responseHz.size(); ++i)
         response << number (r.responseHz[i]) << "," << number (r.responseDb[i]) << "\n";
 
+    juce::String phase ("hz,phase_deg,group_delay_ms\n");
+
+    for (size_t i = 0; i < r.responseHz.size() && i < r.phaseDeg.size(); ++i)
+        phase << number (r.responseHz[i]) << "," << number (r.phaseDeg[i]) << "," << number (r.groupDelayMs[i]) << "\n";
+
+    juce::String stereo ("hz,left_db,right_db,mid_db,side_db\n");
+
+    for (size_t i = 0; i < r.responseHz.size() && i < r.rightDb.size(); ++i)
+        stereo << number (r.responseHz[i]) << "," << number (r.responseDb[i]) << "," << number (r.rightDb[i]) << ","
+               << number (r.midDb[i]) << "," << number (r.sideDb[i]) << "\n";
+
+    juce::String cpu ("block_size,median_us,worst_us,median_percent,worst_percent\n");
+
+    for (const auto& c : r.performance)
+        cpu << c.blockSize << "," << number (c.medianUs) << "," << number (c.worstUs) << "," << number (c.percent) << ","
+            << number (c.worstPercent) << "\n";
+
+    juce::String impulse ("ms,value\n");
+
+    for (size_t i = 0; i < r.impulseMs.size(); ++i)
+        impulse << number (r.impulseMs[i]) << "," << number (r.impulse[i]) << "\n";
+
     juce::String byLevel ("hz");
 
     for (const auto& level : r.levelResponses)
@@ -120,6 +142,11 @@ juce::String save (const measure::Results& r, const juce::File& folder)
         intermod << number (im.levelDb) << "," << number (im.imdPercent) << "," << number (im.differenceDb) << ","
                  << number (im.lowDb) << "," << number (im.highDb) << "\n";
 
+    juce::String aliasing ("in_hz,not_harmonics_db\n");
+
+    for (size_t i = 0; i < r.aliasingSweep.inHz.size(); ++i)
+        aliasing << number (r.aliasingSweep.inHz[i]) << "," << number (r.aliasingSweep.notHarmonicsDb[i]) << "\n";
+
     juce::String gate ("in_dbfs,gain_db\n");
 
     for (size_t i = 0; i < r.gateLevelsDb.size(); ++i)
@@ -167,6 +194,10 @@ juce::String save (const measure::Results& r, const juce::File& folder)
     auto ok = folder.getChildFile ("report.txt").replaceWithText (text)
            && folder.getChildFile ("response.csv").replaceWithText (response)
            && folder.getChildFile ("response by level.csv").replaceWithText (byLevel)
+           && folder.getChildFile ("phase.csv").replaceWithText (phase)
+           && folder.getChildFile ("impulse.csv").replaceWithText (impulse)
+           && folder.getChildFile ("stereo.csv").replaceWithText (stereo)
+           && folder.getChildFile ("cpu.csv").replaceWithText (cpu)
            && folder.getChildFile ("levels.csv").replaceWithText (levels)
            && folder.getChildFile ("curve.csv").replaceWithText (curve)
            && folder.getChildFile ("steps.csv").replaceWithText (trackCsv ("seconds,gain_db", r.steps))
@@ -174,12 +205,19 @@ juce::String save (const measure::Results& r, const juce::File& folder)
            && folder.getChildFile ("gate.csv").replaceWithText (gate)
            && folder.getChildFile ("harmonics by frequency.csv").replaceWithText (byFrequency)
            && folder.getChildFile ("intermod.csv").replaceWithText (intermod)
+           && folder.getChildFile ("aliasing sweep.csv").replaceWithText (aliasing)
            && folder.getChildFile ("model.csv").replaceWithText (modelCsv)
            && folder.getChildFile ("model levels.csv").replaceWithText (modelLevels)
            && folder.getChildFile ("model curve.csv").replaceWithText (modelCurve);
 
     ok = ok && savePicture (folder.getChildFile ("response.png"), [&r] (Plot& p) { plots::response (p, r); })
             && savePicture (folder.getChildFile ("response by level.png"), [&r] (Plot& p) { plots::levels (p, r); })
+            && savePicture (folder.getChildFile ("phase.png"), [&r] (Plot& p) { plots::phase (p, r); })
+            && savePicture (folder.getChildFile ("group delay.png"), [&r] (Plot& p) { plots::groupDelay (p, r); })
+            && savePicture (folder.getChildFile ("impulse.png"), [&r] (Plot& p) { plots::impulse (p, r); })
+            && savePicture (folder.getChildFile ("stereo left right.png"), [&r] (Plot& p) { plots::stereo (p, r, false); })
+            && savePicture (folder.getChildFile ("stereo mid side.png"), [&r] (Plot& p) { plots::stereo (p, r, true); })
+            && savePicture (folder.getChildFile ("cpu.png"), [&r] (Plot& p) { plots::cpu (p, r); })
             && savePicture (folder.getChildFile ("eq split.png"), [&r] (Plot& p) { plots::eqSplit (p, r); })
             && savePicture (folder.getChildFile ("gain.png"), [&r] (Plot& p) { plots::gain (p, r); })
             && savePicture (folder.getChildFile ("thd.png"), [&r] (Plot& p) { plots::thd (p, r); })
@@ -190,6 +228,8 @@ juce::String save (const measure::Results& r, const juce::File& folder)
             && savePicture (folder.getChildFile ("h2 h3 by frequency.png"), [&r] (Plot& p) { plots::harmonicsByFrequency (p, r, 0.0); })
             && savePicture (folder.getChildFile ("two tones 0 dBFS.png"), [&r] (Plot& p) { plots::spectrum (p, r, 2); })
             && savePicture (folder.getChildFile ("aliasing.png"), [&r] (Plot& p) { plots::spectrum (p, r, 3); })
+            && savePicture (folder.getChildFile ("aliasing map.png"), [&r] (Plot& p) { plots::aliasingMap (p, r); })
+            && savePicture (folder.getChildFile ("aliasing by frequency.png"), [&r] (Plot& p) { plots::aliasingByFrequency (p, r); })
             && savePicture (folder.getChildFile ("noise.png"), [&r] (Plot& p) { plots::spectrum (p, r, 4); })
             && savePicture (folder.getChildFile ("model curve.png"), [&r] (Plot& p) { plots::modelCurve (p, r); })
             && savePicture (folder.getChildFile ("model response.png"), [&r] (Plot& p) { plots::modelResponse (p, r); })
