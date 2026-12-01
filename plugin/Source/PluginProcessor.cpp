@@ -225,6 +225,10 @@ juce::String InspectorProcessor::loadPlugin (const juce::PluginDescription& desc
     if (measuring)
         return "Wait until the measuring is done (or cancel it)";
 
+    // Inside itself it would only measure the plugin it holds (or nothing), with one more layer in the way.
+    if (description.name == JucePlugin_Name && description.manufacturerName == JucePlugin_Manufacturer)
+        return "Inspector can not load itself: choose the plugin you want to measure";
+
     double rate;
     int block;
     bool isPrepared;
@@ -414,6 +418,15 @@ juce::StringArray InspectorProcessor::findInstalledPlugins()
         files.addArray (format->searchPathsForPlugins (format->getDefaultLocationsToSearch(), true));
 
     files.sortNatural();
+    return withoutInspector (files);
+}
+
+juce::StringArray InspectorProcessor::withoutInspector (juce::StringArray files)
+{
+    for (int i = files.size(); --i >= 0;)
+        if (juce::File (files[i]).getFileNameWithoutExtension() == JucePlugin_Name)
+            files.remove (i);
+
     return files;
 }
 

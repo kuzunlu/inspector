@@ -139,6 +139,7 @@ target_compile_definitions(AnalyzerTest
         JUCE_USE_CURL=0
         JUCE_PLUGINHOST_VST3=1
         "JucePlugin_Name=\"Inspector\""
+        "JucePlugin_Manufacturer=\"Kursat\""
         "INSPECTOR_VERSION=\"${INSPECTOR_VERSION_TEXT}\"")
 
 target_link_libraries(AnalyzerTest

@@ -89,7 +89,8 @@ projects. It may be used as a manual "real world" test, never in check.bat (the 
 1. Setup: git, JUCE, CMake, build.bat, check.bat, this file, .gitignore. (done)
 2. One target, VST3 + Standalone, named "Inspector". (done: passes audio through)
 3. Load a VST3 and show its editor; live audio passes through it. (done: Load plugin menu of the normal VST3
-   folders + Browse, Unload; the state keeps the plugin and its own state)
+   folders + Browse, Unload; the state keeps the plugin and its own state; Inspector leaves itself out of the menu
+   and will not load itself)
 4. Live mode for guitar: live input-to-output curve, input and output spectrum, levels. The audio thread only copies
    input and output into a ring buffer (no allocation); the screen reads it about 30 times a second. (done)
 5. Offline Measure (live audio stops; one thread, chosen sample rate and block size, so results repeat exactly):

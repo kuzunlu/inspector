@@ -416,6 +416,16 @@ int main (int argc, char* argv[])
         auto* testFx = inspector.getPlugin();
         check (error.isEmpty() && testFx != nullptr, "loads it" + (error.isEmpty() ? juce::String() : ": " + error));
 
+        // Not itself: not in the Load plugin menu, and not through Browse either (the plugin it holds stays).
+        const auto self = repo.getChildFile ("build/Inspector_artefacts/Release/VST3/Inspector.vst3");
+        const auto selfError = inspector.loadPlugin (self);
+        check (self.exists() && selfError.contains ("can not load itself") && inspector.getPlugin() == testFx,
+               "Inspector.vst3 (Browse): \"" + selfError + "\", Test FX stays loaded");
+        const auto listed = InspectorProcessor::withoutInspector (
+            { "C:\\VST3\\Inspector.vst3", "C:\\VST3\\Inspector Test FX.vst3", "C:\\VST3\\Other\\Amp.vst3" });
+        check (listed.joinIntoString ("|") == "C:\\VST3\\Inspector Test FX.vst3|C:\\VST3\\Other\\Amp.vst3",
+               "the Load plugin menu leaves out Inspector.vst3: " + listed.joinIntoString (", "));
+
         if (testFx != nullptr)
         {
             check (testFx->getName() == "Inspector Test FX", "name: " + testFx->getName());

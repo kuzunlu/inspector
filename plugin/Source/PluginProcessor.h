@@ -50,8 +50,9 @@ public:
     juce::AudioPluginInstance* getPlugin() const  { return plugin.get(); }
     juce::String getLoadError() const             { return loadError; }  // why the saved plugin did not load again
 
-    // The .vst3 files in the normal VST3 folders. They are only found, not loaded.
+    // The .vst3 files in the normal VST3 folders, without Inspector itself. They are only found, not loaded.
     juce::StringArray findInstalledPlugins();
+    static juce::StringArray withoutInspector (juce::StringArray files);
 
     // The newest input and output, for the live view (the audio thread writes it, the message thread reads it).
     LiveTap liveTap;
