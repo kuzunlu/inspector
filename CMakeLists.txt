@@ -49,6 +49,7 @@ juce_add_plugin(Inspector
 target_sources(Inspector
     PRIVATE
         plugin/Source/Analysis.cpp
+        plugin/Source/CustomAmp.cpp
         plugin/Source/LiveView.cpp
         plugin/Source/Measure.cpp
         plugin/Source/Model.cpp
@@ -119,6 +120,7 @@ juce_add_console_app(AnalyzerTest
 target_sources(AnalyzerTest
     PRIVATE
         plugin/Source/Analysis.cpp
+        plugin/Source/CustomAmp.cpp
         plugin/Source/LiveView.cpp
         plugin/Source/Measure.cpp
         plugin/Source/Model.cpp

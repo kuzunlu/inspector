@@ -43,7 +43,8 @@ the project.
   (ring buffer: audio thread writes input before and output after the plugin, channel 1 only, lined up by the
   plugin's latency), `LiveView` (curve, spectra, levels), `Analysis` (spectrum, sine level, peak, RMS; no GUI),
   `Measure` (the offline measurements; no GUI), `Model` (the fit after measuring: EQ before -> clipping curve -> EQ
-  after, and its error; no GUI), `MeasurePanel` (Measure's settings, progress, results, Save report),
+  after, and its error; no GUI), `CustomAmp` (the model as a custom-amp preset + IR, saved with the report; no GUI),
+  `MeasurePanel` (Measure's settings, progress, results, Save report),
   `ResultsView` (tabs: Response, Levels, EQ split, Gain, THD, Harmonics, H2/H3, Spectra, Curve, Memory, Model,
   Numbers; `plots::` fills a graph from results),
   `Plot` (a simple graph: grid, labels, lines (solid or dashed) or bars), `Report` (saves report.txt, CSVs and PNGs),
@@ -113,7 +114,7 @@ projects. It may be used as a manual "real world" test, never in check.bat (the 
    The rest, in this order (the user's call, 2026-11-30: analyse and visualise first, MODELLING LAST): pictures of
    the app and a better UI (done), release.ps1 (done: v0.1.0), the user tries the app on a real plugin (not yet),
    Part 4 done (2026-12-01): the Wiener-Hammerstein fit with its error in dB (`Model`, tab Model, model CSVs and
-   PNGs). Still to come: export the fit as a custom-amp preset (to A/B it).
+   PNGs). Part 5 done (2026-12-01): the model as a custom-amp preset (to A/B it), saved with every report.
 
 ## Measuring: what was learned (keep these rules)
 
@@ -193,6 +194,29 @@ projects. It may be used as a manual "real world" test, never in check.bat (the 
   correction can not be seen by any check (Test FX is linear at -40).
 - Points above the noise (+20 dB) and above a gate (+10 dB) only. Near a gate at 100 Hz the THD still misses (the
   1 ms gate chatters on a 100 Hz sine).
+
+## The custom-amp preset: what was learned (keep these rules)
+
+- custom-amp (read only, never changed from here) runs `eq` and `gain` blocks oversampled (8x at 48 kHz) and allows
+  an `ir` block only at the end. So: EQ before -> `eq` block of filter bands (fitted), curve -> `gain` block, EQ
+  after -> `ir` block (a minimum-phase WAV next to the preset, at the measuring rate, 16384 samples, the drive
+  taken back off). `auto_level: false` (else custom-amp changes the level), `coupling_nf: 0` (else a 7.2 Hz
+  input capacitor). Its gain block's own 10 Hz DC high-pass stays (can not be turned off).
+- Its `custom` curve is the model's curve family exactly: x / (1 + |x / level|^p)^(1 / p), p = 2^(3 (1 - softness)),
+  so p goes 1 to 8 only; a symmetric knee of 30 or more becomes the `hard` curve (exact). The drive brings the clip
+  level to 1. Checked: bias shift's curve 0.00000000 clip levels off.
+- Bands: the cookbook filters' analog forms (custom-amp runs them at 384 kHz). Fitted from 100 Hz to 3 kHz only
+  (below, the EQ split goes flat where even the loud sweep does not clip hard: from 50 Hz the bands copied that dip).
+  One band at a time picks greedily and told a bad story (4 bands for a high-pass and a peak), so every kind goes
+  first once and the fewest bands win: a band must help 0.05 dB RMS and counts 0.05 dB (the split is only good to
+  about 0.1 dB). EQ clip EQ: highpass1 223 Hz, peak 1003 Hz +5.5 dB q 1.13, peak 2.7 kHz -0.4 dB (true 200 Hz,
+  1 kHz +6 dB q 1), within 0.16 dB of the true EQ. The checks work the bands out with custom-amp's DIGITAL formulas.
+- The whole chain at small signals (bands + level + drive + the IR's own DFT) is within 0.003 dB of the measured
+  response, 30 Hz to 15 kHz.
+- Manual A/B (2026-12-01, custom-amp's `EngineTest render` on the exported Test FX EQ clip EQ preset, sines at 100 Hz,
+  1 kHz, 3 kHz from -40 to 0 dBFS, against Test FX worked out exactly in Python in the scratchpad): the fundamental
+  within 0.26 dB everywhere (worst 100 Hz at 0 dBFS), THD close (100 Hz -10 dBFS: 3.9% against 5.3%, near the
+  clip point, where the fitted high-pass's 223 Hz against the true 200 Hz drives a little less).
 
 ## Drawing: what was learned
 

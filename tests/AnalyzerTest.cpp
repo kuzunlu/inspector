@@ -4,6 +4,7 @@
 //   AnalyzerTest <repo folder>     (check.bat passes it)
 
 #include "../plugin/Source/Analysis.h"
+#include "../plugin/Source/CustomAmp.h"
 #include "../plugin/Source/LiveView.h"
 #include "../plugin/Source/PluginEditor.h"
 #include "../plugin/Source/PluginProcessor.h"
@@ -1259,11 +1260,12 @@ int main (int argc, char* argv[])
                                           "steps.png", "after loud.png", "gate.png", "harmonics by frequency.csv",
                                           "intermod.csv", "h2 h3 by frequency.png", "two tones 0 dBFS.png", "aliasing.png",
                                           "noise.png", "model.csv", "model levels.csv", "model curve.csv",
-                                          "model curve.png", "model response.png", "model gain.png", "model thd.png" })
+                                          "model curve.png", "model response.png", "model gain.png", "model thd.png",
+                                          customamp::presetFileName, customamp::irFileName })
                     if (folder.getChildFile (name).getSize() == 0)
                         missing.add (name);
 
-                check (error.isEmpty() && missing.isEmpty(), "writes all 33 files" + (missing.isEmpty() ? juce::String()
+                check (error.isEmpty() && missing.isEmpty(), "writes all 35 files" + (missing.isEmpty() ? juce::String()
                                                                                                          : ", missing: " + missing.joinIntoString (", "))
                                                                  + error);
 
@@ -1292,6 +1294,209 @@ int main (int argc, char* argv[])
                            + juce::String (picture.getHeight()));
                 check (folder.getChildFile ("report.txt").loadFileAsString().contains ("do not publish"),
                        "report.txt says not to publish it");
+
+                std::cout << "The model as a custom-amp preset (EQ clip EQ)\n";
+                {
+                    const auto preset = customamp::make (split);
+
+                    // The bands, worked out the way custom-amp does: its digital filters (the formulas of its
+                    // Filters.cpp) at 8 x 48 kHz, as it runs them. Independent of Inspector's analog forms.
+                    const auto digitalDb = [] (const customamp::Band& b, double hz)
+                    {
+                        const auto coreRate = 8.0 * 48000.0;
+                        const auto pi = juce::MathConstants<double>::pi;
+                        double b0 = 1.0, b1 = 0.0, b2 = 0.0, a1 = 0.0, a2 = 0.0;
+
+                        if (b.kind == "highpass1" || b.kind == "lowpass1")
+                        {
+                            const auto k = std::tan (pi * b.freq / coreRate);
+                            b0 = b.kind == "highpass1" ? 1 / (1 + k) : k / (1 + k);
+                            b1 = b.kind == "highpass1" ? -1 / (1 + k) : k / (1 + k);
+                            a1 = (k - 1) / (k + 1);
+                        }
+                        else
+                        {
+                            const auto w0 = 2 * pi * b.freq / coreRate, cosW = std::cos (w0), alpha = std::sin (w0) / (2 * b.q);
+                            const auto a = std::pow (10.0, b.gainDb / 40), sq = 2 * std::sqrt (a) * alpha;
+                            double n[3], d[3];
+
+                            if (b.kind == "lowpass")
+                            {
+                                n[0] = (1 - cosW) / 2; n[1] = 1 - cosW; n[2] = (1 - cosW) / 2;
+                                d[0] = 1 + alpha; d[1] = -2 * cosW; d[2] = 1 - alpha;
+                            }
+                            else if (b.kind == "highpass")
+                            {
+                                n[0] = (1 + cosW) / 2; n[1] = -(1 + cosW); n[2] = (1 + cosW) / 2;
+                                d[0] = 1 + alpha; d[1] = -2 * cosW; d[2] = 1 - alpha;
+                            }
+                            else if (b.kind == "peak")
+                            {
+                                n[0] = 1 + alpha * a; n[1] = -2 * cosW; n[2] = 1 - alpha * a;
+                                d[0] = 1 + alpha / a; d[1] = -2 * cosW; d[2] = 1 - alpha / a;
+                            }
+                            else if (b.kind == "lowshelf")
+                            {
+                                n[0] = a * ((a + 1) - (a - 1) * cosW + sq); n[1] = 2 * a * ((a - 1) - (a + 1) * cosW);
+                                n[2] = a * ((a + 1) - (a - 1) * cosW - sq);
+                                d[0] = (a + 1) + (a - 1) * cosW + sq; d[1] = -2 * ((a - 1) + (a + 1) * cosW);
+                                d[2] = (a + 1) + (a - 1) * cosW - sq;
+                            }
+                            else
+                            {
+                                n[0] = a * ((a + 1) + (a - 1) * cosW + sq); n[1] = -2 * a * ((a - 1) + (a + 1) * cosW);
+                                n[2] = a * ((a + 1) + (a - 1) * cosW - sq);
+                                d[0] = (a + 1) - (a - 1) * cosW + sq; d[1] = 2 * ((a - 1) - (a + 1) * cosW);
+                                d[2] = (a + 1) - (a - 1) * cosW - sq;
+                            }
+
+                            b0 = n[0] / d[0]; b1 = n[1] / d[0]; b2 = n[2] / d[0]; a1 = d[1] / d[0]; a2 = d[2] / d[0];
+                        }
+
+                        const auto z = std::polar (1.0, -2 * pi * hz / coreRate);
+                        return 20.0 * std::log10 (std::abs ((b0 + b1 * z + b2 * z * z) / (1.0 + a1 * z + a2 * z * z)));
+                    };
+
+                    const auto bandsDb = [&] (double hz)
+                    {
+                        auto db = preset.eqLevelDb;
+
+                        for (const auto& b : preset.bands)
+                            db += digitalDb (b, hz);
+
+                        return db;
+                    };
+
+                    double worstBands = 0.0, worstAt = 0.0;
+
+                    for (const auto hz : split.responseHz)
+                    {
+                        if (hz < 100.0 || hz > 3000.0)
+                            continue;
+
+                        const auto miss = std::abs (bandsDb (hz) - (testFxEqDb (hz, rate) - testFxEqDb (1000.0, rate)));
+
+                        if (miss > worstBands)
+                        {
+                            worstBands = miss;
+                            worstAt = hz;
+                        }
+                    }
+
+                    juce::StringArray bandText;
+
+                    for (const auto& b : preset.bands)
+                        bandText.add (b.kind + " " + juce::String (b.freq, 0) + " Hz"
+                                      + (b.kind == "peak" || b.kind.endsWith ("shelf") ? " " + juce::String (b.gainDb, 2) + " dB" : juce::String())
+                                      + (b.kind == "peak" || b.kind == "highpass" || b.kind == "lowpass" ? " q " + juce::String (b.q, 2) : juce::String()));
+
+                    // The story, too: a 1st-order high-pass near 200 Hz and a peak near 1 kHz of about +6 dB.
+                    const auto has = [&preset] (const juce::String& kind, double lowHz, double highHz, double lowDb, double highDb)
+                    {
+                        for (const auto& b : preset.bands)
+                            if (b.kind == kind && b.freq >= lowHz && b.freq <= highHz && b.gainDb >= lowDb && b.gainDb <= highDb)
+                                return true;
+
+                        return false;
+                    };
+
+                    check (preset.fitRmsDb < 0.1 && worstBands < 0.2 && preset.bands.size() <= 3
+                               && has ("highpass1", 170.0, 235.0, 0.0, 0.0) && has ("peak", 950.0, 1050.0, 5.0, 7.0),
+                           "EQ before as bands: " + bandText.joinIntoString (", ") + ", level " + juce::String (preset.eqLevelDb, 2)
+                               + " dB; " + juce::String (preset.fitRmsDb, 3) + " dB RMS from the guess, at most "
+                               + juce::String (worstBands, 3) + " dB from the true EQ (at " + juce::String (worstAt, 0)
+                               + " Hz) from 100 Hz to 3 kHz (expected below 0.1 and 0.2, at most 3 bands, among them highpass1 170-235 Hz and a "
+                               "peak 950-1050 Hz of +5 to +7 dB; true: highpass1 200 Hz, peak 1 kHz +6 dB q 1)");
+
+                    check (preset.hard && std::abs (preset.driveDb + 20.0 * std::log10 (split.model.curve.clip)) < 1e-6,
+                           "the curve: \"hard\" with drive " + juce::String (preset.driveDb, 2)
+                               + " dB, so it clips where the model does (expected a hard curve)");
+
+                    // The files: the JSON's blocks, and the IR's own magnitude (its DFT) against what it should do.
+                    // Then the whole chain at small signals (bands + level + drive + IR) against the measured response.
+                    const auto json = juce::JSON::parse (folder.getChildFile (customamp::presetFileName));
+                    const auto* chain = json["chain"].getArray();
+                    juce::StringArray types;
+
+                    if (chain != nullptr)
+                        for (const auto& entry : *chain)
+                            types.add (entry["type"].toString());
+
+                    std::unique_ptr<juce::AudioFormatReader> reader (juce::WavAudioFormat().createReaderFor (
+                        new juce::FileInputStream (folder.getChildFile (customamp::irFileName)), true));
+                    double worstIr = 0.0, worstChain = 0.0, worstIrAt = 0.0, worstChainAt = 0.0;
+
+                    if (reader != nullptr)
+                    {
+                        juce::AudioBuffer<float> ir (1, (int) reader->lengthInSamples);
+                        reader->read (&ir, 0, ir.getNumSamples(), 0, true, false);
+                        const auto drive = (double) json["chain"][types.indexOf ("gain")]["drive_db"];
+
+                        for (size_t i = 0; i < split.responseHz.size(); ++i)
+                        {
+                            const auto hz = split.responseHz[i];
+
+                            if (hz < 30.0 || hz > 15000.0)
+                                continue;
+
+                            // The IR's magnitude at exactly this frequency: its DFT there.
+                            std::complex<double> sum;
+
+                            for (int n = 0; n < ir.getNumSamples(); ++n)
+                                sum += (double) ir.getSample (0, n) * std::polar (1.0, -juce::MathConstants<double>::twoPi * hz * n / reader->sampleRate);
+
+                            const auto irDb = 20.0 * std::log10 (std::abs (sum));
+                            const auto missIr = std::abs (irDb - preset.postDb[i]);
+                            const auto missChain = std::abs (bandsDb (hz) + drive + irDb - split.responseDb[i]);
+
+                            if (missIr > worstIr)
+                            {
+                                worstIr = missIr;
+                                worstIrAt = hz;
+                            }
+
+                            if (missChain > worstChain)
+                            {
+                                worstChain = missChain;
+                                worstChainAt = hz;
+                            }
+                        }
+                    }
+
+                    check (types.joinIntoString (",") == "eq,gain,ir" && ! (bool) json["auto_level"]
+                               && json["chain"][1]["curve"].toString() == "hard" && reader != nullptr && worstIr < 0.1
+                               && worstChain < 0.1,
+                           "the files: blocks " + types.joinIntoString (", ") + ", auto_level "
+                               + json["auto_level"].toString() + "; the IR's own magnitude off by at most "
+                               + juce::String (worstIr, 3) + " dB (" + juce::String (worstIrAt, 0)
+                               + " Hz), the whole chain at small signals off the measured response by "
+                               + juce::String (worstChain, 3) + " dB (" + juce::String (worstChainAt, 0)
+                               + " Hz), 30 Hz to 15 kHz (expected eq, gain, ir, false, below 0.1 and 0.1)");
+                }
+
+                {
+                    // A soft, uneven curve (bias shift): custom-amp's custom curve x / (1 + |x / level|^p)^(1 / p),
+                    // with its p = 2^(3 (1 - softness)), behind the drive, must be the model's curve.
+                    const auto preset = customamp::make (bias);
+                    const auto drive = std::pow (10.0, preset.driveDb / 20.0);
+                    const auto p = std::pow (2.0, 3.0 * (1.0 - preset.softness));
+                    double worstShape = 0.0;
+
+                    for (int i = -400; i <= 400; ++i)
+                    {
+                        const auto u = 4.0 * bias.model.curve.clip * i / 400.0;
+                        const auto x = drive * u;
+                        const auto level = x >= 0 ? preset.top : preset.bottom;
+                        const auto custom = x / std::pow (1 + std::pow (std::abs (x / level), p), 1 / p);
+                        worstShape = std::max (worstShape, std::abs (custom / drive - bias.model.curve (u)) / bias.model.curve.clip);
+                    }
+
+                    check (! preset.hard && ! preset.kneeCapped && worstShape < 1e-6,
+                           "Bias shift's curve as custom-amp's custom curve (top " + juce::String (preset.top, 3) + ", bottom "
+                               + juce::String (preset.bottom, 3) + ", softness " + juce::String (preset.softness, 3)
+                               + ", drive " + juce::String (preset.driveDb, 2) + " dB): off by at most "
+                               + juce::String (worstShape, 8) + " clip levels (expected below 1e-6)");
+                }
 
                 // Set INSPECTOR_KEEP_REPORT to look at the pictures afterwards.
                 if (juce::SystemStats::getEnvironmentVariable ("INSPECTOR_KEEP_REPORT", {}).isEmpty())

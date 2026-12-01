@@ -9,6 +9,7 @@
 #include <cmath>
 #include <complex>
 #include <functional>
+#include <numeric>
 
 namespace model
 {
@@ -123,13 +124,16 @@ std::array<double, maxHarmonic + 1> harmonicsOf (const Curve& curve, double u, i
     return amplitudes;
 }
 
-// The curve's gain for the fundamental of a sine of peak u (its "describing function"), dB.
+} // namespace
+
 double fundamentalDb (const Curve& curve, double u)
 {
     u = std::max (u, 1e-12);
     return toDb (harmonicsOf (curve, u, 1)[1] / u);
 }
 
+namespace
+{
 const auto smallSignalLevel = gainFor (-40.0);  // the level of Results::responseDb: it may already bend a little
 
 // One level sweep, with the EQ before and the small-signal response at each of its harmonics (index k).
@@ -210,7 +214,7 @@ double cost (const Curve& curve, const std::vector<Tone>& tones, size_t every)
 }
 
 // The fit's numbers: the clip level in dB, the asymmetry in dB and log2 of the knee, kept within sensible limits.
-using Guess = std::array<double, 3>;
+using Guess = std::vector<double>;
 
 Curve curveFor (const Guess& g)
 {
@@ -220,18 +224,17 @@ Curve curveFor (const Guess& g)
     c.knee = std::pow (2.0, juce::jlimit (0.0, 6.65, g[2]));  // 1 to 100
     return c;
 }
+} // namespace
 
-// The downhill simplex search (Nelder and Mead) from `start`, with a first step of `step` in each number. It stops
-// when its corners cost the same to within 1e-6 dB squared.
-Guess nelderMead (const Guess& start, const Guess& step, const std::function<double (const Guess&)>& cost, int iterations)
+std::vector<double> nelderMead (const std::vector<double>& start, const std::vector<double>& step,
+                                const std::function<double (const std::vector<double>&)>& cost, int iterations)
 {
-    std::array<Guess, 4> p;
-    std::array<double, 4> c {};
+    const auto n = start.size();
+    std::vector<Guess> p (n + 1, start);
+    std::vector<double> c (n + 1);
 
-    for (size_t i = 0; i < 4; ++i)
+    for (size_t i = 0; i <= n; ++i)
     {
-        p[i] = start;
-
         if (i > 0)
             p[i][i - 1] += step[i - 1];
 
@@ -240,24 +243,25 @@ Guess nelderMead (const Guess& start, const Guess& step, const std::function<dou
 
     for (int it = 0; it < iterations; ++it)
     {
-        std::array<size_t, 4> order { 0, 1, 2, 3 };
+        std::vector<size_t> order (n + 1);
+        std::iota (order.begin(), order.end(), (size_t) 0);
         std::sort (order.begin(), order.end(), [&c] (size_t a, size_t b) { return c[a] < c[b]; });
-        const auto best = order[0], second = order[2], worst = order[3];
+        const auto best = order[0], second = order[n - 1], worst = order[n];
 
         if (c[worst] - c[best] < 1e-6)
             break;
 
-        Guess centre {};
+        Guess centre (n, 0.0);
 
-        for (size_t i = 0; i < 3; ++i)
-            for (size_t d = 0; d < 3; ++d)
-                centre[d] += p[order[i]][d] / 3.0;
+        for (size_t i = 0; i < n; ++i)
+            for (size_t d = 0; d < n; ++d)
+                centre[d] += p[order[i]][d] / (double) n;
 
         const auto along = [&] (double t)
         {
-            Guess q;
+            Guess q (n);
 
-            for (size_t d = 0; d < 3; ++d)
+            for (size_t d = 0; d < n; ++d)
                 q[d] = centre[d] + t * (p[worst][d] - centre[d]);
 
             return q;
@@ -290,12 +294,12 @@ Guess nelderMead (const Guess& start, const Guess& step, const std::function<dou
             }
             else
             {
-                for (size_t i = 0; i < 4; ++i)
+                for (size_t i = 0; i <= n; ++i)
                 {
                     if (i == best)
                         continue;
 
-                    for (size_t d = 0; d < 3; ++d)
+                    for (size_t d = 0; d < n; ++d)
                         p[i][d] = 0.5 * (p[i][d] + p[best][d]);
 
                     c[i] = cost (p[i]);
@@ -306,8 +310,6 @@ Guess nelderMead (const Guess& start, const Guess& step, const std::function<dou
 
     return p[(size_t) std::distance (c.begin(), std::min_element (c.begin(), c.end()))];
 }
-} // namespace
-
 double Curve::operator() (double x) const
 {
     const auto level = x >= 0.0 ? clip * std::sqrt (asymmetry) : clip / std::sqrt (asymmetry);

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <vector>
 
 namespace measure
@@ -56,4 +57,12 @@ Fit fit (const measure::Results&);
 
 // What the knee means, in words.
 const char* kneeText (double knee);
+
+// The curve's gain for the fundamental of a sine of peak u (its "describing function"), dB.
+double fundamentalDb (const Curve&, double u);
+
+// The downhill simplex search (Nelder and Mead) for the numbers that make `cost` smallest, from `start`, with a
+// first step of `step` in each number. It stops when its corners cost the same to within 1e-6.
+std::vector<double> nelderMead (const std::vector<double>& start, const std::vector<double>& step,
+                                const std::function<double (const std::vector<double>&)>& cost, int iterations);
 } // namespace model

@@ -1,5 +1,6 @@
 #include "Report.h"
 
+#include "CustomAmp.h"
 #include "ResultsView.h"
 
 #include <juce_graphics/juce_graphics.h>
@@ -199,6 +200,10 @@ juce::String save (const measure::Results& r, const juce::File& folder)
         ok = ok && savePicture (folder.getChildFile ("harmonics " + juce::String (juce::roundToInt (sweep.hz)) + " Hz 0 dBFS.png"),
                                 [&r, &sweep] (Plot& p) { plots::harmonics (p, r, sweep.hz, 0.0); });
 
-    return ok ? juce::String() : "Could not write every file in " + folder.getFullPathName();
+    if (! ok)
+        return "Could not write every file in " + folder.getFullPathName();
+
+    // The model as a custom-amp preset, to A/B it against the plugin.
+    return customamp::save (r, folder);
 }
 } // namespace report
