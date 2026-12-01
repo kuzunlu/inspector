@@ -129,6 +129,40 @@ juce::String save (const measure::Results& r, const juce::File& folder)
     for (size_t i = 0; i < r.curveIn.size(); ++i)
         curve << number (r.curveIn[i]) << "," << number (r.curveOut[i]) << "\n";
 
+    // The model: its EQs and its response at each sweep level; its gain and THD on the level sweeps; its curve.
+    const auto& m = r.model;
+    juce::String modelCsv ("hz,eq_before_db,eq_after_db");
+
+    for (const auto& level : r.levelResponses)
+        modelCsv << ",model_db_at_" << juce::roundToInt (level.levelDb) << "_dbfs";
+
+    modelCsv << "\n";
+
+    for (size_t i = 0; i < m.preDb.size() && i < m.postDb.size(); ++i)
+    {
+        modelCsv << number (r.responseHz[i]) << "," << number (m.preDb[i]) << "," << number (m.postDb[i]);
+
+        for (const auto& db : m.levelResponsesDb)
+            modelCsv << "," << number (db[i]);
+
+        modelCsv << "\n";
+    }
+
+    juce::String modelLevels ("hz,in_dbfs,model_gain_db,model_thd_percent\n");
+
+    for (size_t i = 0; i < r.levelSweeps.size() && i < m.levelSweeps.size(); ++i)
+        for (size_t k = 0; k < r.levelSweeps[i].points.size() && k < m.levelSweeps[i].gainDb.size(); ++k)
+            modelLevels << number (r.levelSweeps[i].hz) << "," << number (r.levelSweeps[i].points[k].inDb) << ","
+                        << number (m.levelSweeps[i].gainDb[k]) << "," << number (m.levelSweeps[i].thdPercent[k]) << "\n";
+
+    juce::String modelCurve ("in,out\n");
+
+    for (int i = 0; i <= 400; ++i)
+    {
+        const auto x = 4.0 * m.curve.clip * (i / 200.0 - 1.0);
+        modelCurve << number (x) << "," << number (m.curve (x)) << "\n";
+    }
+
     auto ok = folder.getChildFile ("report.txt").replaceWithText (text)
            && folder.getChildFile ("response.csv").replaceWithText (response)
            && folder.getChildFile ("response by level.csv").replaceWithText (byLevel)
@@ -138,7 +172,10 @@ juce::String save (const measure::Results& r, const juce::File& folder)
            && folder.getChildFile ("after loud.csv").replaceWithText (trackCsv ("seconds_after_loud,change_db", r.afterLoud))
            && folder.getChildFile ("gate.csv").replaceWithText (gate)
            && folder.getChildFile ("harmonics by frequency.csv").replaceWithText (byFrequency)
-           && folder.getChildFile ("intermod.csv").replaceWithText (intermod);
+           && folder.getChildFile ("intermod.csv").replaceWithText (intermod)
+           && folder.getChildFile ("model.csv").replaceWithText (modelCsv)
+           && folder.getChildFile ("model levels.csv").replaceWithText (modelLevels)
+           && folder.getChildFile ("model curve.csv").replaceWithText (modelCurve);
 
     ok = ok && savePicture (folder.getChildFile ("response.png"), [&r] (Plot& p) { plots::response (p, r); })
             && savePicture (folder.getChildFile ("response by level.png"), [&r] (Plot& p) { plots::levels (p, r); })
@@ -152,7 +189,11 @@ juce::String save (const measure::Results& r, const juce::File& folder)
             && savePicture (folder.getChildFile ("h2 h3 by frequency.png"), [&r] (Plot& p) { plots::harmonicsByFrequency (p, r, 0.0); })
             && savePicture (folder.getChildFile ("two tones 0 dBFS.png"), [&r] (Plot& p) { plots::spectrum (p, r, 2); })
             && savePicture (folder.getChildFile ("aliasing.png"), [&r] (Plot& p) { plots::spectrum (p, r, 3); })
-            && savePicture (folder.getChildFile ("noise.png"), [&r] (Plot& p) { plots::spectrum (p, r, 4); });
+            && savePicture (folder.getChildFile ("noise.png"), [&r] (Plot& p) { plots::spectrum (p, r, 4); })
+            && savePicture (folder.getChildFile ("model curve.png"), [&r] (Plot& p) { plots::modelCurve (p, r); })
+            && savePicture (folder.getChildFile ("model response.png"), [&r] (Plot& p) { plots::modelResponse (p, r); })
+            && savePicture (folder.getChildFile ("model gain.png"), [&r] (Plot& p) { plots::modelGain (p, r); })
+            && savePicture (folder.getChildFile ("model thd.png"), [&r] (Plot& p) { plots::modelThd (p, r); });
 
     for (const auto& sweep : r.levelSweeps)
         ok = ok && savePicture (folder.getChildFile ("harmonics " + juce::String (juce::roundToInt (sweep.hz)) + " Hz 0 dBFS.png"),

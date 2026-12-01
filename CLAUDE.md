@@ -42,9 +42,11 @@ the project.
   plugin code "Insp" (never change it). `PluginProcessor` (hosting, state), `PluginEditor` (window), `LiveTap`
   (ring buffer: audio thread writes input before and output after the plugin, channel 1 only, lined up by the
   plugin's latency), `LiveView` (curve, spectra, levels), `Analysis` (spectrum, sine level, peak, RMS; no GUI),
-  `Measure` (the offline measurements; no GUI), `MeasurePanel` (Measure's settings, progress, results, Save report),
-  `ResultsView` (tabs: Response, Gain, THD, Harmonics, Curve, Numbers; `plots::` fills a graph from results),
-  `Plot` (a simple graph: grid, labels, lines or bars), `Report` (saves report.txt, CSVs and PNGs),
+  `Measure` (the offline measurements; no GUI), `Model` (the fit after measuring: EQ before -> clipping curve -> EQ
+  after, and its error; no GUI), `MeasurePanel` (Measure's settings, progress, results, Save report),
+  `ResultsView` (tabs: Response, Levels, EQ split, Gain, THD, Harmonics, H2/H3, Spectra, Curve, Memory, Model,
+  Numbers; `plots::` fills a graph from results),
+  `Plot` (a simple graph: grid, labels, lines (solid or dashed) or bars), `Report` (saves report.txt, CSVs and PNGs),
   `SignalGenerator` (live mode's test signals: on the audio thread, before the tap and the plugin, it replaces
   the input in every input channel; a DI file is swapped in under a SpinLock the audio thread only tries).
 - `testfx/Source/`: Inspector Test FX, a VST3 only for the checks (plugin code "Itfx"). Its modes are simple and
@@ -109,9 +111,9 @@ projects. It may be used as a manual "real world" test, never in check.bat (the 
    Part 3 done: intermod (1 + 1.2 kHz), aliasing (5 kHz at 0 dBFS), noise floor, H2/H3 by input frequency from the
    sweeps (tabs H2/H3 and Spectra). Test FX got a Noise knob (white noise of a known RMS, seed reset in reset()).
    The rest, in this order (the user's call, 2026-11-30: analyse and visualise first, MODELLING LAST): pictures of
-   the app and a better UI (the user asked); the user tries the app on a real plugin; then last, the
-   Wiener-Hammerstein fit with its error in dB,
-   export the fit as a custom-amp preset (to A/B it), release.ps1.
+   the app and a better UI (done), release.ps1 (done: v0.1.0), the user tries the app on a real plugin (not yet),
+   Part 4 done (2026-12-01): the Wiener-Hammerstein fit with its error in dB (`Model`, tab Model, model CSVs and
+   PNGs). Still to come: export the fit as a custom-amp preset (to A/B it).
 
 ## Measuring: what was learned (keep these rules)
 
@@ -167,6 +169,30 @@ projects. It may be used as a manual "real world" test, never in check.bat (the 
   there reads -57 dB at 1 kHz, about -30 dB at 5 kHz). H3 there matches the steady sine within 0.1 dB (-9.74 / -9.64).
 - Two tones 1 + 1.2 kHz repeat every 200 Hz, so at 48 kHz every product and alias lands on a 200 Hz grid and the
   exact DFT of 240 samples is the expected answer (IMD 51.01% both). 5 kHz at 48 kHz repeats every 48 samples.
+
+## Model: what was learned (keep these rules)
+
+- **The model:** EQ before (Measure's EQ-split guess, 0 dB at 1 kHz; flat when there is no EQ before) -> a curve
+  with slope 1 at 0 -> EQ after (holds all the gain). The curve: x / (1 + |x|^knee)^(1 / knee) in clip levels, the
+  + side clip x sqrt (asymmetry), the - side clip / sqrt (asymmetry). Knee about 2.7 is tanh (within 1.7% of the clip
+  level); 100 (the top limit) is a hard clip. Three numbers: clip level (dBFS of a 1 kHz input peak), asymmetry,
+  knee.
+- **Fitted only to the level sweeps** (gain of the fundamental fully; THD and H2 a quarter, both floored at 0.1%):
+  a rough search (clip level every 3 dB x 8 knees, every 3rd point), then the simplex twice. The responses at each
+  sweep level are NOT used for the fit: they are the real test of the model (30 Hz to 5 kHz; above that aliasing).
+- **With a sine in, the filters' phases do not matter:** the curve sees a sine of |pre (f)| x level, and harmonic k
+  only gets |post (k f)|. So the model's numbers come from one period of the curve (128 points, harmonics by DFT),
+  no time-domain filters. A response at level L = small-signal + fundamental gain of the curve at |pre| x L - the same
+  at -40 dBFS (the -40 dBFS sweep may already bend a little; Test FX can not show that, it is linear there).
+- Test FX: Clip -17.99 dBFS (true -18.06), EQ clip EQ -23.77 (true -23.89 = -18.06 - the EQ's +5.85 dB at 1 kHz), knee
+  at the top limit, asymmetry 0.00; responses off by 0.10 dB RMS (worst -0.77 dB at 30 Hz where the EQ split goes
+  flat). The small rest: the plugin clips sampled (no oversampling), the model is continuous. Compressor: 8 dB RMS
+  off (it is not a curve: memory). Bias shift: knee 2.2, + side 3.7 dB higher.
+- Breaks tried, each FAILs: no EQ before (EQ clip EQ clips at -16.3, 3.1 dB RMS off), knee fixed at 2.7, no
+  asymmetry (bias shift), "always clips" (EQ alone), model = measured (compressor 0.00 dB off). The -40 dBFS
+  correction can not be seen by any check (Test FX is linear at -40).
+- Points above the noise (+20 dB) and above a gate (+10 dB) only. Near a gate at 100 Hz the THD still misses (the
+  1 ms gate chatters on a 100 Hz sine).
 
 ## Drawing: what was learned
 

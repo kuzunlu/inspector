@@ -996,6 +996,44 @@ int main (int argc, char* argv[])
                            + juce::String (testFxEqDb (200.0, rate) - testFxEqDb (1000.0, rate), 2) + ")");
             }
 
+            std::cout << "Model: EQ before -> clipping curve -> EQ after\n";
+            {
+                // The truth: Clip is clip (4 x) at +-0.5, so it clips at an input peak of 0.125 (-18.06 dBFS). In EQ
+                // clip EQ the EQ before lifts 1 kHz first, so a 1 kHz input clips that much lower.
+                const auto clipAloneDb = 20.0 * std::log10 (0.5 / 4.0);
+                const auto clipAfterEqDb = clipAloneDb - testFxEqDb (1000.0, rate);
+
+                for (const auto* m : { &clip, &split })
+                {
+                    const auto& f = m->model;
+                    const auto expected = m == &clip ? clipAloneDb : clipAfterEqDb;
+                    const auto clipDb = 20.0 * std::log10 (f.curve.clip);
+                    const auto asymmetryDb = 20.0 * std::log10 (f.curve.asymmetry);
+                    check (f.found && f.clips && std::abs (clipDb - expected) < 0.2 && f.curve.knee >= 12.0
+                               && std::abs (asymmetryDb) < 0.2,
+                           juce::String (m == &clip ? "Clip" : "EQ clip EQ") + ": the curve clips at " + juce::String (clipDb, 2)
+                               + " dBFS (true " + juce::String (expected, 2) + "), knee " + juce::String (f.curve.knee, 1)
+                               + " (expected 12 or more: hard), + side " + juce::String (asymmetryDb, 2)
+                               + " dB higher (expected 0)");
+                    // The worst response miss is at the low end, where even the loudest sweep does not clip hard
+                    // and the EQ split goes flat; the worst THD miss at the clip point, where THD jumps.
+                    check (f.responseRmsDb < 0.2 && std::abs (f.responseWorstDb) < 1.0 && f.gainRmsDb < 0.2
+                               && std::abs (f.gainWorstDb) < 0.3 && std::abs (f.thdWorstDb) < 6.0,
+                           "  the model against the measurements (expected RMS below 0.2 dB, worst below 1 dB, 0.3 dB, 6 dB): responses RMS " + juce::String (f.responseRmsDb, 3)
+                               + " dB, worst " + juce::String (f.responseWorstDb, 2) + " dB (" + juce::String (f.responseWorstHz, 0)
+                               + " Hz, " + juce::String (f.responseWorstLevelDb, 0) + " dBFS); level sweeps RMS "
+                               + juce::String (f.gainRmsDb, 3) + " dB, worst " + juce::String (f.gainWorstDb, 2) + " dB ("
+                               + juce::String (f.gainWorstHz, 0) + " Hz, " + juce::String (f.gainWorstInDb, 0)
+                               + " dBFS); THD worst " + juce::String (f.thdWorstDb, 1) + " dB ("
+                               + juce::String (f.thdWorstHz, 0) + " Hz, " + juce::String (f.thdWorstInDb, 0) + " dBFS)");
+                }
+
+                check (eq48.model.found && ! eq48.model.clips,
+                       "EQ alone: the curve does not clip at the measured levels (clip level "
+                           + juce::String (20.0 * std::log10 (eq48.model.curve.clip), 1) + " dBFS); responses RMS "
+                           + juce::String (eq48.model.responseRmsDb, 3) + " dB");
+            }
+
             std::cout << "Measure: memory\n";
             for (const auto* m : std::initializer_list<const measure::Results*> { &eq48, &clip })
                 check (! m->attackMs && ! m->releaseMs && ! m->recoveryMs && ! m->gateClosedAtDb
@@ -1182,6 +1220,17 @@ int main (int argc, char* argv[])
                            + "%, alone " + juce::String (bias.aloneThdPercent, 3) + "% (expected over 5 times)");
             }
 
+            // The model has no memory: on the compressor its error must show that. On the bias shift (tanh (4 x + b) -
+            // tanh (b) with b below 0, so the + side reaches 1 - tanh (b) and the - side only -1 - tanh (b)) the curve
+            // must come out soft and higher on the + side.
+            check (comp.model.found && comp.model.responseRmsDb > 3.0,
+                   "Compressor: the model (no memory) is far off: responses RMS " + juce::String (comp.model.responseRmsDb, 2)
+                       + " dB (expected over 3)");
+            const auto biasAsymmetryDb = 20.0 * std::log10 (bias.model.curve.asymmetry);
+            check (bias.model.found && bias.model.clips && bias.model.curve.knee < 4.0 && biasAsymmetryDb > 1.0,
+                   "Bias shift: the curve's knee " + juce::String (bias.model.curve.knee, 2) + " (expected soft, below 4: tanh is about 2.7), + side "
+                       + juce::String (biasAsymmetryDb, 2) + " dB higher (expected over 1)");
+
             // Noise: Test FX adds white noise of -80 dB RMS.
             setMode (*testFx, "Gain");
             setParameter (*testFx, "Noise", 60.0f / 100.0f);  // -80 on -140..-40
@@ -1209,11 +1258,12 @@ int main (int argc, char* argv[])
                                           "harmonics 3000 Hz 0 dBFS.png", "steps.csv", "after loud.csv", "gate.csv",
                                           "steps.png", "after loud.png", "gate.png", "harmonics by frequency.csv",
                                           "intermod.csv", "h2 h3 by frequency.png", "two tones 0 dBFS.png", "aliasing.png",
-                                          "noise.png" })
+                                          "noise.png", "model.csv", "model levels.csv", "model curve.csv",
+                                          "model curve.png", "model response.png", "model gain.png", "model thd.png" })
                     if (folder.getChildFile (name).getSize() == 0)
                         missing.add (name);
 
-                check (error.isEmpty() && missing.isEmpty(), "writes all 26 files" + (missing.isEmpty() ? juce::String()
+                check (error.isEmpty() && missing.isEmpty(), "writes all 33 files" + (missing.isEmpty() ? juce::String()
                                                                                                          : ", missing: " + missing.joinIntoString (", "))
                                                                  + error);
 

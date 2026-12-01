@@ -51,6 +51,7 @@ target_sources(Inspector
         plugin/Source/Analysis.cpp
         plugin/Source/LiveView.cpp
         plugin/Source/Measure.cpp
+        plugin/Source/Model.cpp
         plugin/Source/MeasurePanel.cpp
         plugin/Source/Plot.cpp
         plugin/Source/PluginEditor.cpp
@@ -120,6 +121,7 @@ target_sources(AnalyzerTest
         plugin/Source/Analysis.cpp
         plugin/Source/LiveView.cpp
         plugin/Source/Measure.cpp
+        plugin/Source/Model.cpp
         plugin/Source/MeasurePanel.cpp
         plugin/Source/Plot.cpp
         plugin/Source/PluginEditor.cpp

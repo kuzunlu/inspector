@@ -1,5 +1,7 @@
 #pragma once
 
+#include "Model.h"
+
 #include <juce_audio_processors/juce_audio_processors.h>
 
 #include <functional>
@@ -148,6 +150,9 @@ struct Results
     // (1.3% for a hard clip at 4x, 50 Hz, 48 kHz) is only the sampling at a sharp corner, so a loop starts at 5%.
     double loopWidth = 0.0;
     bool isLoop() const                        { return loopWidth > 0.05; }
+
+    // The model fitted to all of the above (EQ before -> clipping curve -> EQ after), and how far off it is.
+    model::Fit model;
 
     juce::String summary() const;
 };

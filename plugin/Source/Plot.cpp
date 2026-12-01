@@ -122,7 +122,17 @@ void Plot::paint (juce::Graphics& g)
                 started = true;
             }
 
-            g.strokePath (path, juce::PathStrokeType (1.6f));
+            if (s.dashed)
+            {
+                const float dashes[] = { 6.0f, 4.0f };
+                juce::Path dashed;
+                juce::PathStrokeType (1.6f).createDashedStroke (dashed, path, dashes, 2);
+                g.fillPath (dashed);
+            }
+            else
+            {
+                g.strokePath (path, juce::PathStrokeType (1.6f));
+            }
         }
     }
 

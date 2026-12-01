@@ -284,6 +284,122 @@ void curve (Plot& p, const measure::Results& r)
 
     p.series.push_back (std::move (s));
 }
+
+void modelCurve (Plot& p, const measure::Results& r)
+{
+    p.clear();
+    const auto& m = r.model;
+    p.title = "The model's clipping curve (no memory)";
+    p.xLabel = "into the curve, as the peak of a 1 kHz input sine (the EQ before is 0 dB at 1 kHz)";
+    p.yLabel = "out, before the EQ after";
+
+    // Four times the clip level each way; up to +6 dBFS when it does not clip.
+    const auto reach = m.clips ? 4.0 * m.curve.clip : 2.0;
+    const auto top = std::max (std::abs (m.curve (reach)), std::abs (m.curve (-reach))) * 1.3;
+    p.xMin = -reach;
+    p.xMax = reach;
+    p.yMin = -top;
+    p.yMax = top;
+    p.xTicks = { -reach, -reach / 2.0, 0.0, reach / 2.0, reach };
+    p.yTicks = { -top / 1.3, -top / 2.6, 0.0, top / 2.6, top / 1.3 };
+    const auto decimals = juce::jlimit (0, 6, 2 - (int) std::floor (std::log10 (reach)));
+    p.xTickText = p.yTickText = [decimals] (double v) { return juce::String (v, decimals); };
+
+    Plot::Series straight { "no clipping", Plot::text.withAlpha (0.5f), { { -reach, -reach }, { reach, reach } }, false, true };
+    Plot::Series bent { "the curve", juce::Colour (0xffff9933), {}, false };
+
+    for (int i = 0; i <= 400; ++i)
+    {
+        const auto x = reach * (i / 200.0 - 1.0);
+        bent.points.push_back ({ x, m.curve (x) });
+    }
+
+    p.series.push_back (std::move (straight));
+    p.series.push_back (std::move (bent));
+    p.note = m.clips ? "clips at " + juce::String (20.0 * std::log10 (m.curve.clip), 1) + " dBFS; knee "
+                           + juce::String (m.curve.knee, 1) + ", " + model::kneeText (m.curve.knee) + "; + side "
+                           + juce::String (std::round (200.0 * std::log10 (m.curve.asymmetry)) / 10.0 + 0.0, 1) + " dB higher"
+                     : juce::String ("it does not clip up to +6 dBFS: the model is the EQ alone");
+}
+
+void modelResponse (Plot& p, const measure::Results& r)
+{
+    p.clear();
+    p.title = "Response at each sweep level: measured, and the model (dashed)";
+    std::vector<const std::vector<double>*> curves;
+
+    for (const auto& level : r.levelResponses)
+        curves.push_back (&level.db);
+
+    for (const auto& db : r.model.levelResponsesDb)
+        curves.push_back (&db);
+
+    responseAxes (p, r, curves);
+
+    for (size_t i = 0; i < r.levelResponses.size(); ++i)
+    {
+        const auto t = r.levelResponses.size() > 1 ? (float) i / (float) (r.levelResponses.size() - 1) : 1.0f;
+        const auto colour = juce::Colour (0xff4da3ff).interpolatedWith (juce::Colour (0xffff9933), t);
+        p.series.push_back (curveSeries (dbText (r.levelResponses[i].levelDb), colour, r.responseHz, r.levelResponses[i].db));
+
+        if (i < r.model.levelResponsesDb.size())
+        {
+            auto model = curveSeries ({}, colour, r.responseHz, r.model.levelResponsesDb[i]);
+            model.dashed = true;
+            p.series.push_back (std::move (model));
+        }
+    }
+
+    p.note = "the model is off by " + juce::String (r.model.responseRmsDb, 2) + " dB RMS from 30 Hz to "
+           + juce::String (model::errorTopHz / 1000.0, 0) + " kHz; worst " + juce::String (r.model.responseWorstDb, 2) + " dB at "
+           + hzText (r.model.responseWorstHz) + " Hz, " + dbText (r.model.responseWorstLevelDb) + " dBFS";
+}
+
+void modelGain (Plot& p, const measure::Results& r)
+{
+    gain (p, r);
+    p.title = "Gain of the fundamental: measured, and the model (dashed)";
+
+    for (size_t i = 0; i < r.levelSweeps.size() && i < r.model.levelSweeps.size(); ++i)
+    {
+        const auto& sweep = r.levelSweeps[i];
+        Plot::Series s { {}, Plot::colourForHz (sweep.hz), {}, false, true };
+
+        for (size_t k = 0; k < sweep.points.size() && k < r.model.levelSweeps[i].gainDb.size(); ++k)
+        {
+            const auto db = r.model.levelSweeps[i].gainDb[k];
+            s.points.push_back ({ sweep.points[k].inDb, db });
+            p.yMin = std::min (p.yMin, std::floor (db / 3.0) * 3.0);
+            p.yMax = std::max (p.yMax, std::ceil (db / 3.0) * 3.0);
+        }
+
+        p.series.push_back (std::move (s));
+    }
+
+    p.yTicks = ticksBetween (p.yMin, p.yMax, p.yMax - p.yMin > 30.0 ? 6.0 : 3.0);
+    p.note = "the model is off by " + juce::String (r.model.gainRmsDb, 2) + " dB RMS; worst " + juce::String (r.model.gainWorstDb, 2)
+           + " dB at " + hzText (r.model.gainWorstHz) + " Hz, " + dbText (r.model.gainWorstInDb) + " dBFS";
+}
+
+void modelThd (Plot& p, const measure::Results& r)
+{
+    thd (p, r);
+    p.title = "THD: measured, and the model (dashed)";
+
+    for (size_t i = 0; i < r.levelSweeps.size() && i < r.model.levelSweeps.size(); ++i)
+    {
+        const auto& sweep = r.levelSweeps[i];
+        Plot::Series s { {}, Plot::colourForHz (sweep.hz), {}, false, true };
+
+        for (size_t k = 0; k < sweep.points.size() && k < r.model.levelSweeps[i].thdPercent.size(); ++k)
+            s.points.push_back ({ sweep.points[k].inDb, thdToY (r.model.levelSweeps[i].thdPercent[k]) });
+
+        p.series.push_back (std::move (s));
+    }
+
+    p.note = "worst miss " + juce::String (r.model.thdWorstDb, 1) + " dB at " + hzText (r.model.thdWorstHz) + " Hz, "
+           + dbText (r.model.thdWorstInDb) + " dBFS (below 0.1% counts as 0.1%)";
+}
 } // namespace plots
 
 namespace
@@ -501,10 +617,17 @@ ResultsView::ResultsView()
     spectrumChoice.setSelectedId (3, juce::dontSendNotification);
     spectrumChoice.onChange = [this] { showSpectrum(); };
 
-    for (auto* tab : { &byFrequencyTab, &spectrumTab })
+    modelChoice.addItem ("The clipping curve", 1);
+    modelChoice.addItem ("Response at each level", 2);
+    modelChoice.addItem ("Gain", 3);
+    modelChoice.addItem ("THD", 4);
+    modelChoice.setSelectedId (1, juce::dontSendNotification);
+    modelChoice.onChange = [this] { showModel(); };
+
+    for (auto* tab : { &byFrequencyTab, &spectrumTab, &modelTab })
     {
-        auto* box = tab == &byFrequencyTab ? &byFrequencyLevel : &spectrumChoice;
-        auto* plot = tab == &byFrequencyTab ? &byFrequencyPlot : &spectrumPlot;
+        auto* box = tab == &byFrequencyTab ? &byFrequencyLevel : tab == &spectrumTab ? &spectrumChoice : &modelChoice;
+        auto* plot = tab == &byFrequencyTab ? &byFrequencyPlot : tab == &spectrumTab ? &spectrumPlot : &modelPlot;
         tab->addAndMakeVisible (*box);
         tab->addAndMakeVisible (*plot);
         tab->onResize = [tab, box, plot]
@@ -550,6 +673,7 @@ ResultsView::ResultsView()
     tabs.addTab ("Spectra", tabColour, &spectrumTab, false);
     tabs.addTab ("Curve", tabColour, &curvePlot, false);
     tabs.addTab ("Memory", tabColour, &memoryTab, false);
+    tabs.addTab ("Model", tabColour, &modelTab, false);
     tabs.addTab ("Numbers", tabColour, &numbers, false);
     tabs.setCurrentTabIndex (numbersTab);
     addAndMakeVisible (tabs);
@@ -602,6 +726,7 @@ void ResultsView::setResults (std::shared_ptr<const measure::Results> newResults
     showMemory();
     showByFrequency();
     showSpectrum();
+    showModel();
 
     if (tabs.getCurrentTabIndex() == numbersTab)
         tabs.setCurrentTabIndex (0);
@@ -646,6 +771,23 @@ void ResultsView::showSpectrum()
         plots::spectrum (spectrumPlot, *results, spectrumChoice.getSelectedId() - 1);
 
     spectrumPlot.repaint();
+}
+
+void ResultsView::showModel()
+{
+    if (results != nullptr)
+    {
+        if (modelChoice.getSelectedId() == 1)
+            plots::modelCurve (modelPlot, *results);
+        else if (modelChoice.getSelectedId() == 2)
+            plots::modelResponse (modelPlot, *results);
+        else if (modelChoice.getSelectedId() == 3)
+            plots::modelGain (modelPlot, *results);
+        else
+            plots::modelThd (modelPlot, *results);
+    }
+
+    modelPlot.repaint();
 }
 
 void ResultsView::resized()

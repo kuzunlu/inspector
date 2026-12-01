@@ -1034,6 +1034,7 @@ Results run (juce::AudioProcessor& plugin, const Settings& settings, const std::
         measureAliasing (player, settings, r.measuredLatency, r);
         measureNoise (player, settings, r.measuredLatency, r);
         measureCurve (player, settings, r.measuredLatency, r);
+        r.model = model::fit (r);
     }
     catch (const Cancelled&)
     {
@@ -1186,6 +1187,34 @@ juce::String Results::summary() const
                          + "% of the output peak): filters before or after the clipping, or a memory effect"
                    : juce::String ("a line (gap ") + juce::String (100.0 * loopWidth, 2) + "% of the output peak)")
       << "\n";
+
+    if (! model.found)
+        return s;
+
+    const auto& m = model;
+    s << "\nModel: EQ before -> a clipping curve with no memory -> EQ after (\"Wiener-Hammerstein\").\n"
+      << "  EQ before: " << (hasEqBeforeClipping() ? "the guess above" : "none (all EQ after the curve)") << "\n";
+
+    if (m.clips)
+        s << "  Curve: clips at " << dbText (analysis::toDb (m.curve.clip), 1) << " dBFS (the peak of a 1 kHz input sine); knee "
+          << juce::String (m.curve.knee, 1) << ", " << model::kneeText (m.curve.knee) << "; the + side clips "
+          << dbText (std::round (10.0 * analysis::toDb (m.curve.asymmetry)) / 10.0 + 0.0, 1) << " dB higher than the - side\n";
+    else
+        s << "  Curve: it does not clip at the measured levels (up to +6 dBFS): the model is the EQ alone\n";
+
+    s << "  How far off the model is (model minus measured):\n"
+      << "    response at each sweep level, 30 Hz to " << juce::String (model::errorTopHz / 1000.0, 0)
+      << " kHz (not used for the fit): RMS " << juce::String (m.responseRmsDb, 2) << " dB, worst "
+      << dbText (m.responseWorstDb, 2) << " dB (" << juce::String (juce::roundToInt (m.responseWorstHz)) << " Hz, "
+      << dbText (m.responseWorstLevelDb, 0) << " dBFS)\n"
+      << "    level sweeps, gain of the fundamental: RMS " << juce::String (m.gainRmsDb, 2) << " dB, worst "
+      << dbText (m.gainWorstDb, 2) << " dB (" << juce::String (m.gainWorstHz, 0) << " Hz, " << dbText (m.gainWorstInDb, 0)
+      << " dBFS in)\n"
+      << "    level sweeps, THD (below 0.1% counts as 0.1%): worst " << dbText (m.thdWorstDb, 1) << " dB ("
+      << juce::String (m.thdWorstHz, 0) << " Hz, " << dbText (m.thdWorstInDb, 0) << " dBFS in)\n";
+
+    if (attackMs || releaseMs || recoveryMs || gateThresholdDb)
+        s << "  This plugin has memory (see Memory above): the model can not follow its attack, release or gate.\n";
 
     return s;
 }

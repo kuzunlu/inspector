@@ -15,6 +15,7 @@ public:
         juce::Colour colour;
         std::vector<juce::Point<double>> points;
         bool bars = false;  // bars from the bottom up to each point, instead of a line through them
+        bool dashed = false;
     };
 
     juce::String title, xLabel, yLabel, note;  // note: top right, for example "a LOOP"
