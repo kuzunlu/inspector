@@ -39,14 +39,14 @@ the project.
 ## Layout
 
 - `plugin/Source/`: Inspector (one target, VST3 + Standalone). Company "Kursat", manufacturer code "Kurs",
-  plugin code "Insp" (never change it). `PluginProcessor` (hosting, state), `PluginEditor` (window), `LiveTap`
+  plugin code "Insp" (never change it). `PluginProcessor` (hosting two chains, state), `Chain` (PluginChain: up to 6 plugins in series; ChainProcessor: a chain, or chain 1 - chain 2, as one AudioProcessor for Measure), `PluginEditor` (window and its chain rows), `LiveTap`
   (ring buffer: audio thread writes input before and output after the plugin, channel 1 only, lined up by the
   plugin's latency), `LiveView` (curve, spectra or scope, levels), `Analysis` (spectrum, sine level, peak, RMS; no GUI),
   `Measure` (the offline measurements; no GUI), `Model` (the fit after measuring: EQ before -> clipping curve -> EQ
   after, and its error; no GUI), `CustomAmp` (the model as a custom-amp preset + IR, saved with the report; no GUI),
   `MeasurePanel` (Measure's settings, progress, results, Save report),
-  `ResultsView` (tabs: Response, Phase, Levels, EQ split, Gain, THD, Harmonics, H2/H3, Spectra, Curve, Memory, Model,
-  Numbers; `plots::` fills a graph from results),
+  `ResultsView` (tabs: Response, Phase, Stereo, CPU, Levels, EQ split, Gain, THD, Harmonics, By frequency, Spectra,
+  Curve, Memory, Model, Numbers; `plots::` fills a graph from results),
   `Plot` (a simple graph: grid, labels, lines (solid or dashed) or bars), `Report` (saves report.txt, CSVs and PNGs),
   `SignalGenerator` (live mode's test signals: on the audio thread, before the tap and the plugin, it replaces
   the input in every input channel; a DI file is swapped in under a SpinLock the audio thread only tries).
@@ -73,7 +73,9 @@ projects. It may be used as a manual "real world" test, never in check.bat (the 
 ## Habits (keep them)
 
 - Checks print "ok"/"FAIL" lines with the measured number and the expected one.
-- Every check must FAIL when the thing it tests is switched off. Try that once for each new check.
+- Every check must FAIL when the thing it tests is switched off. Try that once for each new check. (A break script
+  backs files up, breaks them, builds, runs, and writes them back: never edit sources while one runs, or the
+  write-back throws the edit away. It happened once, 2026-12-02.)
 - Report measured numbers, not "it sounds right". The user often can not listen while we work.
 - Spectrum levels: `analysis::sineAmplitude` adds the power of the bins around a frequency and divides by the
   window's noise bandwidth (Blackman-Harris: 2.0 bins). Without that division an absolute level is 3 dB high
@@ -133,6 +135,97 @@ projects. It may be used as a manual "real world" test, never in check.bat (the 
    left; stereo.csv), CPU (done: tab CPU; every processBlock of a 1 kHz tone timed, 1 s at each block size from 32
    to the measuring one (the plugin is prepared for that; bigger needs a bigger block size chosen), the first tenth
    left out, median and worst; cpu.csv). All six parts done.
+10. Everything else in Plugin Doctor's manual (v2.6, read 2026-12-01; the user: "partial ones included"), one by one:
+   live harmonics (done), THD and H2 to H7 by frequency (done), SMPTE IMD (done), square / saw / triangle (done),
+   a delay slider for the curve (done), a noise ("Random") response with coherence (done), quick repeat (done:
+   Settings::quick = only the click and the -40 dBFS sweep; the panel's "Repeat quickly" toggle starts the next
+   quick one when one finishes (MeasurePanel::shouldRepeat); quick results can not be saved as a report), settable
+   dynamics (done: Settings' step levels and times and the level sweeps' range, in the "More settings..." box; defaults as
+   before; checked with the compressor: steps -50 -> 0 -> -50 dBFS settle at the exact -14.992 dB), more block
+   sizes (done: measure::performanceSizes, the powers of 2 from 32 and 1.5 times them), bypass (done: live audio
+   only, around the plugin, the live tap's latency 0 while bypassed; Measure still measures the plugin), snapshot
+   (done: a PNG of the open panel in Documents\Inspector reports\Snapshots; the plugin's own native window can not be
+   drawn into a picture), A - B view (done: "Show A - B" with B held; plots::difference subtracts B's line read at
+   A's x, between B's points), zoom and pan (done: Plot keeps a zoom apart from its own ranges, with the axis names
+   it belongs to, so it stays when the same graph is filled again and goes when the axes change; xFor / yFor use
+   the range on show; dragZoom / wheel are what the mouse calls, the checks call them too), real-time speed (done:
+   Settings::speed, in the "More settings..." box with the dynamics; real-time speeds pace the blocks by the clock
+   AND tell the plugin it runs in real time, setNonRealtime (false): some plugins sound different offline), L/R
+   and M/S for more analyses (done: every level sweep point also has right, mid and side gain and THD; the Stereo
+   tab shows them at 1 kHz). ALL DONE (2026-12-03). Last, and only after asking the user (they change
+   Inspector's structure): two chains of up to 6 plugins (DONE 2026-12-03, the user asked; see "Two chains"
+   below), external hardware, a command line (not asked for).
+   The Measure panel's left column is full: the bottom buttons are laid out first and the progress text gets what
+   is left (it squashed "Clear B" to a thin line once).
+
+## Two chains: what was learned (keep these rules)
+
+- `PluginChain` (Chain.h): up to 6 plugins in series, each with its own bypass and work buffer; it fits each plugin's
+  channel count the way the single plugin was before. `ChainProcessor` makes a chain one AudioProcessor for Measure,
+  or with a second chain Plugin Doctor's "1 - 2": the same input through both, chain 1 minus chain 2, the one with
+  less latency delayed to line up (a null test). InspectorProcessor owns `chains[2]`, plays chains[playing], reports
+  the playing chain's latency (bypassed plugins left out), and keeps the old API: loadPlugin = first in chain 1 (in
+  place of the one there), getPlugin() = chain 1's first, unloadPlugin = both chains empty.
+- Every change goes through changeChains: the plugins' windows close first (a plugin must not be deleted while its
+  window is open), the change happens under the audio lock, the removed plugin is deleted after, outside the lock.
+  No changes while measuring (refused or ignored).
+- Measure: chain 2 empty = chain 1 as before (the same name, so nothing else changed). With chain 2: "1|2" measures
+  both, and chain 2's results become B (held) in every graph, unless chain 2's half was cancelled; "1 - 2" measures
+  the difference signal. Checked: Test FX 0 dB (100 samples late) - (-6 dB) = -6.041 dB flat, phase 0, latency 100;
+  identical chains cancel to -200 dB.
+- The window: two chain rows under the top bar (Play, a name button per plugin = show its window, M = bypass, X =
+  remove, + Add; "Measure: 1|2 / 1 - 2" once chain 2 has plugins). A slot button's click rebuilds the row, deleting
+  the button whose click is running: so slot clicks only post their action (MessageManager::callAsync, with a
+  SafePointer). The checks click them and run the message loop (AnalyzerTest is built with
+  JUCE_MODAL_LOOPS_PERMITTED=1 for runDispatchLoopUntil; Inspector itself is not).
+- The project keeps both chains (each plugin's description, own state and bypass), the playing chain and the compare;
+  old projects (one <Plugin> right under <Inspector>) open into chain 1; a plugin that is gone is left out, the window
+  says why.
+- Tested hard: 400 random steps (add, remove, bypass, switch, compare, measure, play) with the window open, checking
+  after every step that the reported latency is the playing chain's, the rows have one button per plugin and the
+  shown window belongs to the chosen plugin; and 80 changes while another thread plays (9700 blocks, no crash).
+- play()'s lateGainDb is over a half second that is not a whole number of 1 kHz periods: a delay moves it by about
+  0.001 dB, so checks with latency allow 0.005 dB.
+
+## Harmonics: what was learned (keep these rules)
+
+- Live harmonics (`analysis::harmonics`, Live's View box: Harmonics; and on the spectrum): with the generator's sine,
+  H2 to H9, THD (H2-H9 like Measure), THD+N (everything 20 Hz to 20 kHz but the fundamental's 11 bins), and the
+  "mirrored" ones (Plugin Doctor's words: harmonics above half the rate "reflected off the Nyquist frequency"). A
+  harmonic above half the rate can wrap past the rate (H11 of 4600 Hz: 50.6 kHz -> 2.6 kHz) or reflect off half of it
+  (H7: 32.2 kHz -> 15.8 kHz): the checks need both, only the first did not catch a missing reflection. Test FX Clip at
+  1 kHz, 0 dBFS: THD 41.611%, H3 -9.64 dB, THD+N 43.069%, exactly the DFT of one 48-sample period (H2 to H20).
+- Sweep harmonics H2 to H7 (tab By frequency, with THD by frequency): harmonic k is L ln k early in the sweep, so H6
+  and H7 are only 0.12 s apart, but one 0.17 s window (a quarter before the harmonic) for every order is enough: the
+  next lower order lands on its faded end. (Tried 2026-12-01: windows that fit between the neighbours changed the
+  bias shift's H7 by 0.1 dB, so no check could FAIL without them; back to one window.) The fundamental and the
+  reference are read through the same window. Clip at 1 kHz: H5 -14.57 (exact -14.29), H7 -18.13 (exact -17.53: a
+  hard clip without oversampling leaks aliasing into the harmonic windows), H4 / H6 (not there) -52 / -48 dB, THD
+  -8.05 dB (exact -7.86). Bias shift (even and odd together; at a steady 0 dBFS b = -0.354, so tanh (4 x + b) -
+  tanh (b)): H2 to H7 within 0.13 dB of exact.
+- SMPTE IMD (Measure, Spectra tab around 7 kHz; and a Live source): 60 Hz + 7 kHz at 4:1 (0.8 and 0.2 of the
+  level), the sidebands 7 kHz +- n 60 Hz (n = 1 to 10) as power against 7 kHz, from a 0.68 s FFT (60 Hz's own
+  harmonics sit 20 Hz from the sidebands: 116 x 60 = 6960). Both tones repeat every 2400 samples at 48 kHz, so the
+  exact DFT of one period is the expected answer: Test FX Clip 0.000% / 123.302% / 210.298% at -20 / -10 / 0 dBFS
+  (over 100% is right: the strong 60 Hz pushes the small 7 kHz into the clip and chops it).
+- Square, saw, triangle (Live sources, for the scope like Plugin Doctor's): PolyBLEP corners; square and saw still
+  alias at about -40 dB at 1.1 kHz (and lose 0.12 dB at H3; a cleaner wave needs additive synthesis or oversampling
+  on the audio thread), the triangle -57 dB. The Source menu says so; the harmonics view uses the sine.
+- New generator kinds go at the END of SignalGenerator::Kind: the Source menu's item ids are the kind + 1.
+- Live Delay slider (processor.liveDelay, -480 to +4800 samples): pairs each output sample with the input sample that
+  much further back than the reported latency, for the curve and the scope (a plugin that hides its latency shows a
+  loop that is not there; checked: hidden 100 samples, Delay +100 gives the exact line again).
+
+## Noise response: what was learned (keep these rules)
+
+- Response tab, "White noise" (Plugin Doctor's "Random"): uniform white noise (fixed seed) for 8 s at -40 and 0 dBFS
+  peak; Welch with Hann pieces of 0.68 s, half overlapping, from 0.5 s in, lined up by the latency. Response =
+  |sum cross| / sum input power over each 1/48-octave band; coherence = |cross|^2 / (input x output power).
+- Pieces of 0.17 s smeared the response over +-12 Hz: the EQ's steep slope at 100 Hz read 0.32 dB off (now 0.038).
+- Exact for a clipper without memory and uniform noise up to A: gain g = E[x f(x)] / E[x^2], coherence =
+  g^2 E[x^2] / E[f(x)^2], the same at every frequency. Test FX Clip at 0 dBFS: -2.530 dB (exact -2.544),
+  coherence 0.8111 (exact 0.8097); at -40 dBFS 12.041 dB, coherence 1. Single narrow low bands scatter up to about
+  1 dB at coherence 0.81 (a fifth of the output looks like noise to the straight line); the mean is exact.
    Aliasing sweep checks use an exact fact: a tone whose period is a whole number of samples (48000 / 4800 = 10)
    repeats exactly, so even a hard clip's aliases land on its own harmonics (Clip: -87.5 dB at 4800, -126.8 at
    3000), while 4600 Hz reads -15 dB and its 11th harmonic folds to exactly 2600 Hz (-23.8 dB; 2700 Hz -121.5).

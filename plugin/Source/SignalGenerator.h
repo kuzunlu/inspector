@@ -11,7 +11,8 @@
 class SignalGenerator
 {
 public:
-    enum class Kind { input = 0, sine, twoTones, ramp, bursts, file };
+    // New kinds go at the end (the Source menu uses these numbers).
+    enum class Kind { input = 0, sine, twoTones, ramp, bursts, file, smpte, square, saw, triangle };
 
     // Any thread: what to play. The audio thread reads these at each block.
     std::atomic<Kind> kind { Kind::input };
@@ -23,6 +24,11 @@ public:
     static constexpr double rampSeconds = 3.0, rampLowDb = -60.0;
     // Bursts: burstSeconds at the level, then burstDropDb softer until the next burst, every burstPeriod seconds.
     static constexpr double burstSeconds = 0.2, burstPeriod = 1.0, burstDropDb = 30.0;
+    // SMPTE: 60 Hz at 4/5 of the level and 7 kHz at 1/5 (12 dB down), for intermodulation.
+    // Square and saw: corners softened over one sample on each side (PolyBLEP); they still alias at about -40 dB
+    // (1.1 kHz at 48 kHz), fine for the scope they are for (use the sine for harmonics). Triangle as it is (its
+    // harmonics fall 12 dB per octave: -57 dB). All at Freq, peak = the level.
+    static constexpr double smpteLowHz = 60.0, smpteHighHz = 7000.0;
 
     // Message thread: loads a sound file (its first channel) to play in a loop. Returns an error text, or "".
     juce::String loadFile (const juce::File& file);

@@ -78,13 +78,13 @@ if (-not $Yes) {
 }
 
 $notes = @(
-    "Inspector loads another VST3 plugin and measures it from the outside: what its EQ does, how and where it clips, which harmonics it adds, whether the EQ is before or after the clipping, and its memory (compression, sag or bias shift, gate). Live mode shows the input-to-output curve and the spectrum while you play, or with its own test signals."
+    "Inspector loads other VST3 plugins (two chains of up to six) and measures them from the outside: what the EQ does, how and where it clips, which harmonics it adds, whether the EQ is before or after the clipping, and the memory (compression, sag or bias shift, gate). It fits a simple model (EQ, clipping curve, EQ) and can save it as a custom-amp preset. Live mode shows the input-to-output curve, the spectrum, a scope and the harmonics while you play, or with its own test signals. Two chains can be compared side by side or as a null test (1 - 2)."
     ""
     "**Easiest:** run ``$($installer.Name)``. It installs the VST3 plugin (your DAW lists it under **Kursat**) and the standalone app (Start menu: **Inspector**)."
     ""
     "**Or by hand:** unzip ``Inspector-VST3-$tag.zip`` and copy the ``Inspector.vst3`` folder to ``C:\Program Files\Common Files\VST3\``, then rescan plugins. ``Inspector-App-$tag.zip`` has the standalone app."
     ""
-    "In the app: **Load plugin...**, set its knobs, then **Live** (play, or pick a test signal) or **Measure** (offline: live audio is silent while it runs). **Save report** writes the graphs and the numbers to ``Documents\Inspector reports``. Needs 64-bit Windows."
+    "In the app: **+ Add** a plugin to chain 1 (and chain 2 to compare), set its knobs, then **Live** (play, or pick a test signal) or **Measure** (offline: live audio is silent while it runs). **Save report** writes the graphs and the numbers to ``Documents\Inspector reports``. Needs 64-bit Windows."
     ""
     "For your own learning: please do not publish measured models of paid plugins."
 ) -join "`n"

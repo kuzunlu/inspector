@@ -6,6 +6,7 @@
 #include "../plugin/Source/Analysis.h"
 #include "../plugin/Source/CustomAmp.h"
 #include "../plugin/Source/LiveView.h"
+#include "../plugin/Source/MeasurePanel.h"
 #include "../plugin/Source/PluginEditor.h"
 #include "../plugin/Source/PluginProcessor.h"
 #include "../plugin/Source/Report.h"
@@ -16,6 +17,7 @@
 #include <cmath>
 #include <complex>
 #include <iostream>
+#include <thread>
 
 namespace
 {
@@ -358,7 +360,7 @@ int makePictures (const juce::File& testFxFile, const juce::File& folder)
     }
 
     {
-        inspector.liveScope = true;
+        inspector.liveGraph = InspectorProcessor::LiveGraph::scope;
         std::unique_ptr<juce::AudioProcessorEditor> editor (inspector.createEditorAndMakeActive());
 
         if (auto* live = findChild<LiveView> (*editor))
@@ -366,7 +368,15 @@ int makePictures (const juce::File& testFxFile, const juce::File& folder)
 
         savePicture (*editor, folder.getChildFile ("1 live scope.png"));
         closeWindow (inspector, editor);
-        inspector.liveScope = false;
+        inspector.liveGraph = InspectorProcessor::LiveGraph::harmonics;
+        editor.reset (inspector.createEditorAndMakeActive());
+
+        if (auto* live = findChild<LiveView> (*editor))
+            live->update();
+
+        savePicture (*editor, folder.getChildFile ("1 live harmonics.png"));
+        closeWindow (inspector, editor);
+        inspector.liveGraph = InspectorProcessor::LiveGraph::spectrum;
     }
 
     inspector.releaseResources();
@@ -404,7 +414,574 @@ int makePictures (const juce::File& testFxFile, const juce::File& folder)
     }
 
     closeWindow (inspector, editor);
+
+    // Both chains filled: chain 1 with two plugins (the second bypassed), chain 2 with one and playing, 1 - 2 chosen.
+    inspector.addPlugin (0, testFxFile);
+    inspector.addPlugin (1, testFxFile);
+    inspector.setPluginBypassed (0, 1, true);
+    inspector.setPlaying (1);
+    inspector.compare = InspectorProcessor::Compare::difference;
+    inspector.panel = InspectorProcessor::Panel::none;
+    editor.reset (inspector.createEditorAndMakeActive());
+    savePicture (*editor, folder.getChildFile ("chains.png"));
+    closeWindow (inspector, editor);
     return 0;
+}
+
+// Two chains of up to six plugins (Plugin Doctor's), on Test FX: in series, latency, bypass, the limit, which plays,
+// measuring both or 1 - 2, cancel, no changes while measuring, the project, the window's chain rows, a long random
+// run of changes, and changes while another thread plays.
+void twoChainChecks (const juce::File& testFxFile, const juce::File& repo)
+{
+    const auto gainOf = [] (juce::AudioProcessor* p, double db) { setParameter (*p, "Gain", (float) ((db + 24.0) / 48.0)); };
+    const auto latencyOf = [] (juce::AudioProcessor* p, int samples) { setParameter (*p, "Latency", (float) samples / 4800.0f); };
+    const auto gainValue = [] (juce::AudioProcessor* p) { return findParameter (*p, "Gain")->getValue() * 48.0 - 24.0; };
+    const auto flatWithin = [] (const std::vector<double>& hz, const std::vector<double>& db, double expected)
+    {
+        double worst = db.empty() ? 99.0 : 0.0;
+
+        for (size_t i = 0; i < hz.size() && i < db.size(); ++i)
+            if (hz[i] >= 20.0 && hz[i] <= 15000.0)
+                worst = std::max (worst, std::abs (db[i] - expected));
+
+        return worst;
+    };
+
+    std::cout << "Two chains: plugins in series\n";
+    {
+        InspectorProcessor inspector;
+        const auto e1 = inspector.addPlugin (0, testFxFile), e2 = inspector.addPlugin (0, testFxFile);
+        gainOf (inspector.getPlugin (0, 0), -6.0);
+        gainOf (inspector.getPlugin (0, 1), -3.0);
+        play (inspector);  // delivers the parameters
+        const auto series = play (inspector);
+        check (e1.isEmpty() && e2.isEmpty() && inspector.getChain (0).size() == 2 && inspector.getChain (1).empty()
+                   && std::abs (series.gainDb + 9.0) < 0.001,
+               "two Test FX in chain 1 (-6 and -3 dB): " + gainText (series.gainDb) + " (expected -9.000 dB)" + e1 + e2);
+
+        // Their latencies add up (100 + 50), and the live view lines up by all of it.
+        latencyOf (inspector.getPlugin (0, 0), 100);
+        latencyOf (inspector.getPlugin (0, 1), 50);
+        play (inspector);
+        const auto late = play (inspector);
+        std::vector<float> in, out;
+        inspector.liveTap.read (in, out, LiveView::samples);
+        const auto g = juce::Decibels::decibelsToGain (-9.0f);
+        double worst = in.empty() ? 1.0 : 0.0;
+
+        for (size_t i = 0; i < in.size(); ++i)
+            worst = std::max (worst, (double) std::abs (out[i] - g * in[i]));
+
+        // (lateGainDb's half second is not a whole number of periods, so a delay moves it by up to about 0.002 dB.)
+        check (inspector.getLatencySamples() == 150 && std::abs (late.lateGainDb + 9.0) < 0.005 && worst < 1e-5,
+               "latencies 100 + 50: reported " + juce::String (inspector.getLatencySamples()) + " samples, gain "
+                   + gainText (late.lateGainDb) + ", the live curve off the line by " + dB (worst)
+                   + " (expected 150, -9.000 dB, below -100 dB)");
+
+        // Bypass the second: -6 dB and 100 samples; on again: -9 dB and 150.
+        inspector.setPluginBypassed (0, 1, true);
+        const auto one = play (inspector);
+        const auto oneLatency = inspector.getLatencySamples();
+        inspector.setPluginBypassed (0, 1, false);
+        const auto both = play (inspector);
+        check (std::abs (one.lateGainDb + 6.0) < 0.005 && oneLatency == 100 && std::abs (both.lateGainDb + 9.0) < 0.005
+                   && inspector.getLatencySamples() == 150,
+               "the second bypassed: " + gainText (one.lateGainDb) + ", " + juce::String (oneLatency) + " samples; on again: "
+                   + gainText (both.lateGainDb) + ", " + juce::String (inspector.getLatencySamples())
+                   + " samples (expected -6.000, 100, -9.000, 150)");
+
+        // At most six: the seventh is refused, with the reason.
+        for (int i = 2; i < PluginChain::maxPlugins; ++i)
+            inspector.addPlugin (0, testFxFile);
+
+        const auto seventh = inspector.addPlugin (0, testFxFile);
+        check (inspector.getChain (0).size() == 6 && inspector.getChain (0).full() && seventh.contains ("full"),
+               "six plugins in chain 1, the seventh refused: \"" + seventh + "\"");
+
+        // Removing the first: the second (-3 dB, 50 samples) moves up, the order stays.
+        inspector.removePlugin (0, 0);
+        play (inspector);
+        const auto after = play (inspector);
+        check (inspector.getChain (0).size() == 5 && std::abs (gainValue (inspector.getPlugin (0, 0)) + 3.0) < 0.01
+                   && inspector.getLatencySamples() == 50 && std::abs (after.lateGainDb + 3.0) < 0.005,
+               "the first removed: the first is now the -3 dB one (" + juce::String (gainValue (inspector.getPlugin (0, 0)), 2)
+                   + " dB), " + juce::String (inspector.getLatencySamples()) + " samples, gain " + gainText (after.lateGainDb)
+                   + " (expected -3, 50, -3.000 dB)");
+    }
+
+    {
+        // The chain itself keeps the limit too (not only Inspector's adding): a seventh is refused, and an empty slot
+        // (no plugin) as well.
+        juce::AudioPluginFormatManager formats;
+        formats.addFormat (std::make_unique<juce::VST3PluginFormat>());
+        PluginChain chain;
+        auto accepted = 0;
+
+        for (int i = 0; i < 7; ++i)
+        {
+            PluginChain::Slot slot;
+            slot.plugin = loadTestFx (formats, testFxFile);
+            accepted += chain.insert (chain.size(), std::move (slot), block) ? 1 : 0;
+        }
+
+        const auto emptyRefused = ! chain.insert (0, PluginChain::Slot {}, block);
+        check (accepted == 6 && chain.size() == 6 && emptyRefused,
+               "PluginChain on its own: " + juce::String (accepted) + " of 7 taken, an empty slot refused ("
+                   + (emptyRefused ? "yes" : "no") + ") (expected 6, yes)");
+    }
+
+    std::cout << "Two chains: which one plays\n";
+    {
+        InspectorProcessor inspector;
+        inspector.addPlugin (0, testFxFile);
+        inspector.addPlugin (1, testFxFile);
+        gainOf (inspector.getPlugin (0, 0), -6.0);
+        gainOf (inspector.getPlugin (1, 0), 6.0);
+        play (inspector);
+        const auto first = play (inspector);
+        inspector.setPlaying (1);
+        play (inspector);  // chain 2 gets its parameter with its first block
+        const auto second = play (inspector);
+        inspector.removePlugin (1, 0);
+        const auto empty = play (inspector);
+        check (std::abs (first.gainDb + 6.0) < 0.001 && std::abs (second.gainDb - 6.0) < 0.001 && std::abs (empty.gainDb) < 0.001
+                   && inspector.getPlaying() == 1,
+               "chain 1 (-6 dB) plays " + gainText (first.gainDb) + "; chain 2 (+6 dB) " + gainText (second.gainDb)
+                   + "; an empty chain 2 passes it through: " + gainText (empty.gainDb) + " (expected -6, +6, 0)");
+    }
+
+    // Plays a little through each chain, so both have their parameters (a VST3 parameter reaches the plugin with its
+    // next processed block, and chain 2 is only processed while it plays); chain 1 plays afterwards.
+    const auto deliver = [] (InspectorProcessor& inspector)
+    {
+        inspector.setPlaying (1);
+        play (inspector);
+        inspector.setPlaying (0);
+        play (inspector);
+    };
+
+    measure::Settings quick;
+    quick.quick = true;
+
+    std::cout << "Two chains: measuring both, and 1 - 2\n";
+    {
+        InspectorProcessor inspector;
+        inspector.addPlugin (0, testFxFile);
+        inspector.addPlugin (1, testFxFile);
+        gainOf (inspector.getPlugin (0, 0), -6.0);
+        gainOf (inspector.getPlugin (1, 0), 6.0);
+        deliver (inspector);
+        const auto a = inspector.measureNow (quick, nullptr);
+        const auto b = inspector.held;
+        const auto aOff = flatWithin (a.responseHz, a.responseDb, -6.0);
+        const auto bOff = b != nullptr ? flatWithin (b->responseHz, b->responseDb, 6.0) : 99.0;
+        check (aOff < 0.01 && bOff < 0.01 && a.pluginName == "Chain 1: Inspector Test FX" && b != nullptr
+                   && b->pluginName == "Chain 2: Inspector Test FX",
+               "1|2: chain 1 off -6 dB by " + juce::String (aOff, 4) + " dB, chain 2 (now B) off +6 dB by " + juce::String (bOff, 4)
+                   + " dB; names \"" + a.pluginName + "\", \"" + (b != nullptr ? b->pluginName : juce::String ("none")) + "\"");
+
+        // 1 - 2 with the same gain in both: they cancel exactly.
+        inspector.compare = InspectorProcessor::Compare::difference;
+        gainOf (inspector.getPlugin (1, 0), -6.0);
+        deliver (inspector);
+        const auto null = inspector.measureNow (quick, nullptr);
+        const auto loudest = null.responseDb.empty() ? 0.0 : *std::max_element (null.responseDb.begin(), null.responseDb.end());
+        check (loudest < -150.0 && null.pluginName.startsWith ("1 - 2"),
+               "1 - 2 of the same chain: the loudest point of the response " + juce::String (loudest, 1)
+                   + " dB (expected below -150: they cancel); \"" + null.pluginName + "\"");
+
+        // 0 dB against -6 dB, chain 1 100 samples late: 1 - 0.50119 = 0.49881 (-6.041 dB), flat, lined up by the 100.
+        gainOf (inspector.getPlugin (0, 0), 0.0);
+        latencyOf (inspector.getPlugin (0, 0), 100);
+        deliver (inspector);
+        const auto difference = inspector.measureNow (quick, nullptr);
+        const auto expected = 20.0 * std::log10 (1.0 - std::pow (10.0, -6.0 / 20.0));
+        const auto off = flatWithin (difference.responseHz, difference.responseDb, expected);
+        auto phase = 0.0;
+
+        for (size_t i = 0; i < difference.responseHz.size() && i < difference.phaseDeg.size(); ++i)
+            if (difference.responseHz[i] >= 20.0 && difference.responseHz[i] <= 15000.0)
+                phase = std::max (phase, std::abs (difference.phaseDeg[i]));
+
+        check (off < 0.01 && phase < 0.5 && difference.measuredLatency == 100 && difference.reportedLatency == 100,
+               "1 - 2 (0 dB, 100 samples late) - (-6 dB): off " + juce::String (expected, 3) + " dB by " + juce::String (off, 4)
+                   + " dB, phase within " + juce::String (phase, 3) + " degrees, latency " + juce::String (difference.measuredLatency)
+                   + " measured, " + juce::String (difference.reportedLatency) + " reported (expected below 0.01, below 0.5, 100, 100)");
+
+        // The other way round: chain 2 the late one (70 samples), chain 1 on time. Each chain's own delay lines it up.
+        latencyOf (inspector.getPlugin (0, 0), 0);
+        latencyOf (inspector.getPlugin (1, 0), 70);
+        deliver (inspector);
+        const auto other = inspector.measureNow (quick, nullptr);
+        const auto otherOff = flatWithin (other.responseHz, other.responseDb, expected);
+        check (otherOff < 0.01 && other.reportedLatency == 70,
+               "1 - 2 with chain 2 the late one (70 samples): off " + juce::String (expected, 3) + " dB by " + juce::String (otherOff, 4)
+                   + " dB, latency " + juce::String (other.reportedLatency) + " (expected below 0.01, 70)");
+        latencyOf (inspector.getPlugin (1, 0), 0);
+        latencyOf (inspector.getPlugin (0, 0), 100);
+        deliver (inspector);
+
+        // Live audio still goes through chain 1 alone afterwards.
+        inspector.compare = InspectorProcessor::Compare::both;
+        const auto live = play (inspector);
+        check (std::abs (live.lateGainDb) < 0.005 && inspector.getLatencySamples() == 100,
+               "afterwards live audio goes through chain 1: " + gainText (live.lateGainDb) + ", " + juce::String (inspector.getLatencySamples())
+                   + " samples (expected 0.000 dB, 100)");
+    }
+
+    std::cout << "Two chains: cancelled while measuring chain 2, and no changes while measuring\n";
+    {
+        InspectorProcessor inspector;
+        inspector.addPlugin (0, testFxFile);
+        inspector.addPlugin (1, testFxFile);
+        deliver (inspector);
+        inspector.held = nullptr;
+        const auto a = inspector.measureNow (quick, [] (double p) { return p < 0.75; });
+        const auto afterCancel = play (inspector);
+        check (! a.cancelled && inspector.held == nullptr && ! inspector.isMeasuring() && std::abs (afterCancel.gainDb) < 0.001,
+               juce::String ("cancelled in chain 2's half: chain 1's results kept (") + (a.cancelled ? "no" : "yes")
+                   + "), B left as it was (" + (inspector.held == nullptr ? "yes" : "no") + "), live audio back ("
+                   + gainText (afterCancel.gainDb) + ")");
+
+        juce::String added;
+        auto changed = false;
+        inspector.measureNow (quick, [&] (double)
+        {
+            if (added.isEmpty())
+            {
+                added = inspector.addPlugin (0, testFxFile);
+                inspector.removePlugin (1, 0);
+                inspector.setPluginBypassed (0, 0, true);
+                changed = inspector.getChain (0).size() != 1 || inspector.getChain (1).size() != 1 || inspector.getChain (0).slot (0).bypassed;
+            }
+
+            return true;
+        });
+
+        check (added.contains ("Wait") && ! changed && inspector.getChain (0).size() == 1 && inspector.getChain (1).size() == 1,
+               "while measuring, adding is refused (\"" + added + "\"), removing and bypassing do nothing");
+    }
+
+    std::cout << "Two chains: measuring the Measure button's way (a background thread, results handed back on a timer)\n";
+    {
+        InspectorProcessor inspector;
+        inspector.addPlugin (0, testFxFile);
+        inspector.addPlugin (1, testFxFile);
+        gainOf (inspector.getPlugin (0, 0), -6.0);
+        gainOf (inspector.getPlugin (1, 0), 6.0);
+        deliver (inspector);
+        inspector.held = nullptr;
+
+        const auto waitUntilDone = [&inspector]
+        {
+            for (int i = 0; i < 600 && inspector.isMeasuring(); ++i)
+                juce::MessageManager::getInstance()->runDispatchLoopUntil (50);
+        };
+
+        const auto started = inspector.startMeasuring (quick);
+        waitUntilDone();
+        const auto a = inspector.getResults();
+        const auto b = inspector.held;
+        const auto afterwards = play (inspector);
+        const auto ok = started.isEmpty() && ! inspector.isMeasuring() && a != nullptr && b != nullptr
+                        && flatWithin (a->responseHz, a->responseDb, -6.0) < 0.01 && flatWithin (b->responseHz, b->responseDb, 6.0) < 0.01
+                        && std::abs (afterwards.gainDb + 6.0) < 0.001;
+
+        // Cancelled at once: it stops, and B is not replaced by a cancelled chain 2.
+        const auto heldBefore = inspector.held;
+        inspector.startMeasuring (quick);
+        inspector.cancelMeasuring();
+        waitUntilDone();
+        const auto cancelledOk = ! inspector.isMeasuring() && inspector.getResults() != nullptr && inspector.getResults()->cancelled
+                                 && inspector.held == heldBefore;
+
+        // A report of chain results ("Chain 1: ..." has a colon, which a folder name can not have).
+        const auto folder = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("inspector-check-chains");
+        folder.deleteRecursively();
+        const auto saved = a != nullptr ? report::save (*a, folder) : juce::String ("no results");  // into Temp, not Documents
+        const auto namedFolder = a != nullptr ? report::newFolder (*a) : juce::File();
+        const auto legal = namedFolder.getFileName().startsWith ("Chain 1") && ! namedFolder.getFileName().containsChar (':');
+        folder.deleteRecursively();
+
+        check (ok && cancelledOk && saved.isEmpty() && legal,
+               juce::String ("measured on the thread: both chains, chain 2 as B, live audio back (") + (ok ? "yes" : "NO")
+                   + "); cancelled at once, B kept (" + (cancelledOk ? "yes" : "NO") + "); a report of it saved (" + (saved.isEmpty() ? "yes" : saved)
+                   + "), its folder named \"" + namedFolder.getFileName() + "\"");
+    }
+
+    std::cout << "Two chains: the project keeps both\n";
+    {
+        InspectorProcessor first;
+        first.addPlugin (0, testFxFile);
+        first.addPlugin (0, testFxFile);
+        first.addPlugin (1, testFxFile);
+        gainOf (first.getPlugin (0, 0), -6.0);
+        gainOf (first.getPlugin (0, 1), -3.0);
+        gainOf (first.getPlugin (1, 0), 6.0);
+        deliver (first);
+        first.setPluginBypassed (0, 1, true);
+        first.setPlaying (1);
+        first.compare = InspectorProcessor::Compare::difference;
+        juce::MemoryBlock state;
+        first.getStateInformation (state);
+
+        InspectorProcessor second;
+        second.setStateInformation (state.getData(), (int) state.getSize());
+        const auto same = second.getChain (0).size() == 2 && second.getChain (1).size() == 1
+                          && ! second.getChain (0).slot (0).bypassed && second.getChain (0).slot (1).bypassed
+                          && ! second.getChain (1).slot (0).bypassed && second.getPlaying() == 1
+                          && second.compare == InspectorProcessor::Compare::difference && second.getLoadError().isEmpty()
+                          && std::abs (gainValue (second.getPlugin (0, 0)) + 6.0) < 0.01
+                          && std::abs (gainValue (second.getPlugin (0, 1)) + 3.0) < 0.01
+                          && std::abs (gainValue (second.getPlugin (1, 0)) - 6.0) < 0.01;
+        const auto playsTwo = play (second);
+        check (same && std::abs (playsTwo.gainDb - 6.0) < 0.001,
+               juce::String ("saved and opened again: both chains, the bypass, the gains, chain 2 playing, 1 - 2 (")
+                   + (same ? "yes" : "no") + "); it plays chain 2: " + gainText (playsTwo.gainDb) + " (expected +6.000 dB)");
+
+        // An old project (one plugin, right under <Inspector>) opens into chain 1.
+        juce::XmlElement old ("Inspector");
+        auto* pluginXml = old.createNewChildElement ("Plugin");
+        pluginXml->addChildElement (first.getChain (0).slot (0).description.createXml().release());
+        juce::MemoryBlock pluginState, oldState;
+        first.getPlugin (0, 0)->getStateInformation (pluginState);
+        pluginXml->createNewChildElement ("State")->addTextElement (pluginState.toBase64Encoding());
+        juce::AudioProcessor::copyXmlToBinary (old, oldState);
+        InspectorProcessor fromOld;
+        fromOld.setStateInformation (oldState.getData(), (int) oldState.getSize());
+        const auto oldGain = fromOld.getPlugin() != nullptr ? gainValue (fromOld.getPlugin()) : 99.0;  // (no plugin: a FAIL, not a crash)
+        check (fromOld.getChain (0).size() == 1 && fromOld.getChain (1).empty() && std::abs (oldGain + 6.0) < 0.01,
+               "an old project (one plugin) opens into chain 1, its gain kept: " + juce::String (oldGain, 2) + " dB");
+
+        // A plugin that is gone is left out, the others load, and the window says why.
+        juce::PluginDescription gone;
+        gone.name = "Gone";
+        gone.pluginFormatName = "VST3";
+        gone.fileOrIdentifier = repo.getChildFile ("build/nowhere/Gone.vst3").getFullPathName();
+        juce::XmlElement mixed ("Inspector");
+        auto* chainXml = mixed.createNewChildElement ("Chain");
+        chainXml->setAttribute ("index", 0);
+        chainXml->createNewChildElement ("Plugin")->addChildElement (first.getChain (0).slot (0).description.createXml().release());
+        chainXml->createNewChildElement ("Plugin")->addChildElement (gone.createXml().release());
+        juce::MemoryBlock mixedState;
+        juce::AudioProcessor::copyXmlToBinary (mixed, mixedState);
+        InspectorProcessor fromMixed;
+        fromMixed.setStateInformation (mixedState.getData(), (int) mixedState.getSize());
+        check (fromMixed.getChain (0).size() == 1 && fromMixed.getLoadError().contains ("Gone"),
+               "a project with one plugin gone: the other loads (" + juce::String (fromMixed.getChain (0).size())
+                   + "), and it says why: \"" + fromMixed.getLoadError() + "\"");
+    }
+
+    std::cout << "Two chains: the window's chain rows\n";
+    {
+        InspectorProcessor inspector;
+        inspector.addPlugin (0, testFxFile);
+        inspector.addPlugin (0, testFxFile);
+        inspector.addPlugin (1, testFxFile);
+        inspector.panel = InspectorProcessor::Panel::none;
+        std::unique_ptr<juce::AudioProcessorEditor> editor (inspector.createEditorAndMakeActive());
+        auto* window = dynamic_cast<InspectorEditor*> (editor.get());
+        auto& strip = window->getChainStrip();
+        const auto settle = [] { juce::MessageManager::getInstance()->runDispatchLoopUntil (50); };
+
+        const auto buttonsRight = strip.nameButton (0, 0) != nullptr && strip.nameButton (0, 1) != nullptr && strip.nameButton (0, 2) == nullptr
+                                  && strip.nameButton (1, 0) != nullptr && strip.addButton (0)->isVisible() && strip.addButton (1)->isVisible()
+                                  && strip.compareButton (false)->isVisible() && strip.playButton (0)->getToggleState()
+                                  && strip.nameButton (0, 0)->getToggleState();
+
+        strip.nameButton (1, 0)->onClick();
+        settle();
+        const auto shown = inspector.shownChain == 1 && inspector.shownIndex == 0 && window->getPluginEditor() != nullptr
+                           && window->getPluginEditor()->getAudioProcessor() == inspector.getPlugin (1, 0)
+                           && strip.nameButton (1, 0)->getToggleState();
+
+        strip.bypassButton (0, 1)->onClick();
+        settle();
+        const auto bypassedNow = inspector.getChain (0).slot (1).bypassed && strip.bypassButton (0, 1)->getToggleState();
+
+        strip.removeButton (0, 0)->onClick();
+        settle();
+        const auto removed = inspector.getChain (0).size() == 1 && strip.nameButton (0, 1) == nullptr && inspector.getChain (0).slot (0).bypassed;
+
+        strip.playButton (1)->onClick();
+        strip.compareButton (true)->onClick();
+        const auto played = inspector.getPlaying() == 1 && strip.playButton (1)->getToggleState() && ! strip.playButton (0)->getToggleState()
+                            && inspector.compare == InspectorProcessor::Compare::difference && strip.compareButton (true)->getToggleState();
+
+        strip.removeButton (1, 0)->onClick();
+        settle();
+        const auto noCompare = inspector.getChain (1).empty() && ! strip.compareButton (false)->isVisible()
+                               && window->getPluginEditor() != nullptr && window->getPluginEditor()->getAudioProcessor() == inspector.getPlugin (0, 0);
+
+        for (int i = 1; i < PluginChain::maxPlugins; ++i)
+            inspector.addPlugin (0, testFxFile);
+
+        const auto fullHidesAdd = ! strip.addButton (0)->isVisible() && strip.nameButton (0, 5) != nullptr;
+        closeWindow (inspector, editor);
+
+        check (buttonsRight && shown && bypassedNow && removed && played && noCompare && fullHidesAdd,
+               juce::String ("chain rows: the buttons (") + (buttonsRight ? "yes" : "NO") + "), a name shows that plugin's window ("
+                   + (shown ? "yes" : "NO") + "), M bypasses (" + (bypassedNow ? "yes" : "NO") + "), X removes (" + (removed ? "yes" : "NO")
+                   + "), play and 1 - 2 (" + (played ? "yes" : "NO") + "), no compare without chain 2, the window falls back to chain 1 ("
+                   + (noCompare ? "yes" : "NO") + "), a full chain hides + Add (" + (fullHidesAdd ? "yes" : "NO") + ")");
+    }
+
+    std::cout << "Two chains: a long random run\n";
+    {
+        InspectorProcessor inspector;
+        inspector.setPlayConfigDetails (2, 2, rate, block);
+        inspector.prepareToPlay (rate, block);
+        inspector.panel = InspectorProcessor::Panel::none;
+        std::unique_ptr<juce::AudioProcessorEditor> editor (inspector.createEditorAndMakeActive());
+        auto* window = dynamic_cast<InspectorEditor*> (editor.get());
+        juce::Random random (42);
+        juce::AudioBuffer<float> buffer (2, block);
+        juce::MidiBuffer midi;
+        juce::String broken;
+        int adds = 0, removes = 0, bypasses = 0, switches = 0, measures = 0, blocks = 0;
+
+        for (int step = 0; step < 400 && broken.isEmpty(); ++step)
+        {
+            const auto chain = random.nextInt (2);
+            const auto what = random.nextInt (100);
+
+            if (what < 25)
+            {
+                if (inspector.addPlugin (chain, testFxFile).isEmpty())
+                {
+                    ++adds;
+                    latencyOf (inspector.getPlugin (chain, inspector.getChain (chain).size() - 1), random.nextInt (5) * 10);
+                }
+            }
+            else if (what < 45)
+            {
+                inspector.removePlugin (chain, random.nextInt (7) - 1);  // sometimes no such plugin
+                ++removes;
+            }
+            else if (what < 60)
+            {
+                inspector.setPluginBypassed (chain, random.nextInt (7) - 1, random.nextBool());
+                ++bypasses;
+            }
+            else if (what < 70)
+            {
+                inspector.setPlaying (chain);
+                ++switches;
+            }
+            else if (what < 74)
+            {
+                inspector.compare = random.nextBool() ? InspectorProcessor::Compare::both : InspectorProcessor::Compare::difference;
+            }
+            else if (what < 77)
+            {
+                inspector.measureNow (quick, nullptr);
+                ++measures;
+            }
+            else
+            {
+                for (int b = 0; b < 4; ++b)
+                {
+                    for (int i = 0; i < block; ++i)
+                    {
+                        const auto x = 0.25f * std::sin (0.07f * (float) (blocks * block + i));
+                        buffer.setSample (0, i, x);
+                        buffer.setSample (1, i, x);
+                    }
+
+                    inspector.processBlock (buffer, midi);
+                    ++blocks;
+                }
+            }
+
+            // The rules: at most six, the reported latency is the playing chain's (bypassed ones left out), the chain
+            // rows hold one name button per plugin, and the shown window belongs to a plugin that is there.
+            auto latency = 0;
+            const auto& playingChain = inspector.getChain (inspector.getPlaying());
+
+            for (int i = 0; i < playingChain.size(); ++i)
+                if (! playingChain.slot (i).bypassed)
+                    latency += playingChain.slot (i).plugin->getLatencySamples();
+
+            for (int c = 0; c < 2; ++c)
+            {
+                if (inspector.getChain (c).size() > PluginChain::maxPlugins)
+                    broken = "chain " + juce::String (c + 1) + " has " + juce::String (inspector.getChain (c).size()) + " plugins";
+
+                if (window->getChainStrip().nameButton (c, inspector.getChain (c).size() - 1) == nullptr && ! inspector.getChain (c).empty())
+                    broken = "chain " + juce::String (c + 1) + "'s row lacks a button";
+
+                if (window->getChainStrip().nameButton (c, inspector.getChain (c).size()) != nullptr)
+                    broken = "chain " + juce::String (c + 1) + "'s row has a button too many";
+            }
+
+            if (inspector.getLatencySamples() != latency)
+                broken = "reported latency " + juce::String (inspector.getLatencySamples()) + ", the playing chain's " + juce::String (latency);
+
+            const auto* shownEditor = window->getPluginEditor();
+
+            if (shownEditor != nullptr && shownEditor->getAudioProcessor() != inspector.getPlugin (inspector.shownChain, inspector.shownIndex))
+                broken = "the window shows a plugin that is not the chosen one";
+
+            if (broken.isNotEmpty())
+                broken = "step " + juce::String (step) + ": " + broken;
+        }
+
+        closeWindow (inspector, editor);
+        check (broken.isEmpty() && adds > 20 && removes > 20 && measures > 3,
+               "400 random steps (" + juce::String (adds) + " added, " + juce::String (removes) + " removes, " + juce::String (bypasses)
+                   + " bypasses, " + juce::String (switches) + " switches, " + juce::String (measures) + " measurings, "
+                   + juce::String (blocks) + " blocks): " + (broken.isEmpty() ? juce::String ("every rule held") : broken));
+    }
+
+    std::cout << "Two chains: changes while another thread plays\n";
+    {
+        InspectorProcessor inspector;
+        inspector.setPlayConfigDetails (2, 2, rate, block);
+        inspector.prepareToPlay (rate, block);
+        std::atomic<bool> stop { false };
+        std::atomic<int> played { 0 };
+        std::atomic<bool> loud { false };
+
+        std::thread audio ([&]
+        {
+            juce::AudioBuffer<float> buffer (2, block);
+            juce::MidiBuffer midi;
+
+            while (! stop)
+            {
+                for (int ch = 0; ch < 2; ++ch)
+                    for (int i = 0; i < block; ++i)
+                        buffer.setSample (ch, i, 0.25f * std::sin (0.07f * (float) i));
+
+                inspector.processBlock (buffer, midi);
+
+                if (buffer.getMagnitude (0, block) > 4.0f)  // Test FX at 0 dB never makes it louder
+                    loud = true;
+
+                ++played;
+            }
+        });
+
+        juce::Random random (7);
+
+        for (int step = 0; step < 80; ++step)
+        {
+            const auto chain = random.nextInt (2);
+
+            switch (random.nextInt (4))
+            {
+                case 0:  inspector.addPlugin (chain, testFxFile); break;
+                case 1:  inspector.removePlugin (chain, random.nextInt (std::max (1, inspector.getChain (chain).size()))); break;
+                case 2:  inspector.setPluginBypassed (chain, 0, random.nextBool()); break;
+                default: inspector.setPlaying (chain); break;
+            }
+        }
+
+        stop = true;
+        audio.join();
+        check (played > 50 && ! loud && inspector.getChain (0).size() <= 6 && inspector.getChain (1).size() <= 6,
+               "80 changes while another thread played " + juce::String (played.load()) + " blocks: no crash, nothing wrong in the audio");
+    }
 }
 
 int main (int argc, char* argv[])
@@ -482,6 +1059,15 @@ int main (int argc, char* argv[])
             check (std::abs (played.gainDb + 6.0) < 0.001,
                    "the audio goes through it: gain " + gainText (played.gainDb) + " (expected -6.000 dB)");
 
+            // Bypass: the audio goes around the plugin (0 dB), and back through it when it is off.
+            inspector.bypassed = true;
+            const auto around = play (inspector);
+            inspector.bypassed = false;
+            const auto through = play (inspector);
+            check (std::abs (around.gainDb) < 0.001 && std::abs (through.gainDb + 6.0) < 0.001,
+                   "Bypass: gain " + gainText (around.gainDb) + " bypassed, " + gainText (through.gainDb)
+                       + " again without it (expected 0.000 and -6.000 dB)");
+
             // Like a DAW saving the project and opening it again: the same plugin, with its Gain still at -6 dB.
             juce::MemoryBlock state;
             inspector.getStateInformation (state);
@@ -557,6 +1143,25 @@ int main (int argc, char* argv[])
             check (inspector.getLatencySamples() == 100,
                    "tells the DAW the plugin's latency: " + juce::String (inspector.getLatencySamples()) + " samples (expected 100)");
 
+            // Bypassed, the plugin's 100 samples are not in the way: the live view pairs input and output with no
+            // latency, and they are the same.
+            {
+                inspector.bypassed = true;
+                play (inspector);
+                std::vector<float> bin, bout;
+                inspector.liveTap.read (bin, bout, LiveView::samples);
+                double worst = 0.0;
+
+                for (size_t i = 0; i < bin.size(); ++i)
+                    worst = std::max (worst, (double) std::abs (bout[i] - bin[i]));
+
+                check (inspector.liveTap.getLatency() == 0 && ! bin.empty() && worst == 0.0,
+                       "bypassed: the live tap's latency " + juce::String (inspector.liveTap.getLatency())
+                           + ", output minus input at most " + dB (worst) + " (expected 0 and -inf)");
+                inspector.bypassed = false;
+                play (inspector);
+            }
+
             // The newest 4096 output samples, each paired with the input sample that made it (100 samples earlier).
             std::vector<float> in, out;
             const auto read = inspector.liveTap.read (in, out, LiveView::samples);
@@ -589,6 +1194,187 @@ int main (int argc, char* argv[])
                 check (std::abs (inSineDb + 6.021) < 0.02 && std::abs (outSineDb + 12.021) < 0.02,
                        "spectrum at 1 kHz: input " + juce::String (inSineDb, 3) + " dBFS, output "
                            + juce::String (outSineDb, 3) + " dBFS (expected -6.021 and -12.021)");
+
+                // The plugin hides its latency: the live view then pairs each output sample with the wrong input
+                // sample (a loop instead of the line). The Delay slider (+100 samples) lines them up again.
+                if (auto* report = findParameter (*testFx, "Report latency"))
+                {
+                    report->setValue (0.0f);
+                    play (inspector);
+                    play (inspector);
+                    const auto worstWith = [&inspector, g] (int delay)
+                    {
+                        inspector.liveDelay = delay;
+                        LiveView view (inspector);
+                        view.update();
+                        double worst = 0.0;
+
+                        for (size_t i = 0; i < view.getFrame().in.size(); ++i)
+                            worst = std::max (worst, (double) std::abs (view.getFrame().out[i] - g * view.getFrame().in[i]));
+
+                        return view.getFrame().in.size() == (size_t) LiveView::samples ? worst : 1.0;
+                    };
+
+                    const auto off = worstWith (0), lined = worstWith (100), early = worstWith (-100);
+                    check (inspector.liveTap.getLatency() == 0 && off > 0.1 && lined < 1e-6 && early > 0.1,
+                           "hidden latency: curve off the line by " + juce::String (off, 3) + " with Delay 0, " + dB (lined)
+                               + " with Delay +100, " + juce::String (early, 3) + " with -100 (expected above 0.1, below -120 dB, above 0.1)");
+                    inspector.liveDelay = 0;
+                    report->setValue (1.0f);
+                    play (inspector);
+                    play (inspector);
+                }
+            }
+        }
+    }
+
+    {
+        std::cout << "Live harmonics: Test FX's Clip with the generator's sine at 0 dBFS\n";
+        InspectorProcessor inspector;
+        inspector.loadPlugin (testFxFile);
+
+        if (auto* testFx = inspector.getPlugin())
+        {
+            setMode (*testFx, "Clip");
+            inspector.generator.kind = SignalGenerator::Kind::sine;
+            inspector.generator.levelDb = 0.0;
+            inspector.generator.hz = 1000.0;
+            play (inspector);
+            play (inspector);  // the mode reaches the plugin with the first block
+
+            std::vector<float> in, out;
+            inspector.liveTap.read (in, out, LiveView::samples);
+            const auto frame = LiveView::analyse (in, out, rate, 1000.0);
+            const auto& h = frame.harmonics;
+
+            // The exact DFT of one sampled period (48 samples) of clip (4 sin): every alias lands on a harmonic, so
+            // THD+N is all the harmonics up to 20 kHz together.
+            const auto exact = exactClip (1000.0, 0.0, rate);
+            double first = 0.0, all = 0.0;
+
+            for (int k = 1; k <= 20; ++k)
+            {
+                std::complex<double> sum;
+
+                for (int i = 0; i < 48; ++i)
+                {
+                    const auto x = (float) std::sin (juce::MathConstants<double>::twoPi * i / 48.0);
+                    sum += (double) juce::jlimit (-0.5f, 0.5f, 4.0f * x) * std::polar (1.0, -juce::MathConstants<double>::twoPi * k * i / 48.0);
+                }
+
+                const auto a = 2.0 * std::abs (sum) / 48.0;
+                (k == 1 ? first : all) += k == 1 ? a : a * a;
+            }
+
+            const auto exactThdn = 100.0 * std::sqrt (all) / first;
+            const auto quietestMirrored = h.mirrored.empty() ? -200.0 : h.mirrored.front().db;
+            check (std::abs (h.thdPercent - exact.thdPercent) < 0.01 * exact.thdPercent && h.db.size() == 8
+                       && std::abs (h.db[1] - exact.harmonicsDb[1]) < 0.1 && std::abs (h.thdnPercent - exactThdn) < 0.01 * exactThdn
+                       && quietestMirrored < -80.0,
+                   "1 kHz: THD " + juce::String (h.thdPercent, 3) + "% (exact " + juce::String (exact.thdPercent, 3) + "), H3 "
+                       + juce::String (h.db.size() > 1 ? h.db[1] : 0.0, 2) + " dB (exact " + juce::String (exact.harmonicsDb[1], 2)
+                       + "), THD+N " + juce::String (h.thdnPercent, 3) + "% (exact, H2 to H20: " + juce::String (exactThdn, 3)
+                       + "), loudest mirrored " + juce::String (quietestMirrored, 1) + " dB (expected within 1%, 0.1 dB, 1%, none)");
+
+            // 4600 Hz: the 11th harmonic (50.6 kHz) folds back to 2600 Hz, between the harmonics.
+            inspector.generator.hz = 4600.0;
+            play (inspector);
+            inspector.liveTap.read (in, out, LiveView::samples);
+            const auto high = LiveView::analyse (in, out, rate, 4600.0);
+            // H7 (32.2 kHz) is above half the rate: it reflects off 24 kHz down to 48 - 32.2 = 15.8 kHz. H11 (50.6 kHz)
+            // wraps past the rate to 2.6 kHz.
+            double at2600 = -200.0, at15800 = -200.0;
+
+            for (const auto& m : high.harmonics.mirrored)
+            {
+                if (m.order == 11 && std::abs (m.hz - 2600.0) < 1.0)
+                    at2600 = m.db;
+
+                if (m.order == 7 && std::abs (m.hz - 15800.0) < 1.0)
+                    at15800 = m.db;
+            }
+
+            check (at2600 > -30.0 && at2600 < -18.0 && at15800 > -30.0 && high.harmonics.thdnPercent > high.harmonics.thdPercent,
+                   "4600 Hz: H7 reflected to 15800 Hz at " + juce::String (at15800, 1) + " dB, H11 to 2600 Hz at "
+                       + juce::String (at2600, 1) + " dB (expected above -30, and -30 to -18: the sweep read -23.8); THD+N "
+                       + juce::String (high.harmonics.thdnPercent, 1) + "% above THD " + juce::String (high.harmonics.thdPercent, 1) + "%");
+
+            // The Harmonics view draws H3's bar (odd: orange) up to its level, and not higher.
+            inspector.generator.hz = 1000.0;
+            play (inspector);
+            inspector.liveGraph = InspectorProcessor::LiveGraph::harmonics;
+            {
+                LiveView view (inspector);
+                view.setSize (1200, 276);
+                view.update();
+                const auto image = view.createComponentSnapshot (view.getLocalBounds(), false, 1.0f);
+                const auto box = view.harmonicsBox();
+                const auto x = juce::roundToInt (box.getX() + box.getWidth() / 8.0f * 1.5f);
+                const auto top = LiveView::barTop (box, exact.harmonicsDb[1]);
+                const auto orange = [&image, x] (float y)
+                {
+                    const auto c = image.getPixelAt (x, juce::roundToInt (y));
+                    return c.getRed() > 200 && c.getGreen() > 110 && c.getGreen() < 190 && c.getBlue() < 90;
+                };
+
+                check (orange (top + 3.0f) && orange (box.getBottom() - 3.0f) && ! orange (top - 4.0f),
+                       "the Harmonics view draws H3's bar from the bottom up to " + juce::String (exact.harmonicsDb[1], 1) + " dB");
+
+                // Its axis on its own: 0 dB at the top of the box, -120 dB at the bottom, -60 dB in the middle.
+                check (std::abs (LiveView::barTop (box, 0.0) - box.getY()) < 0.01f
+                           && std::abs (LiveView::barTop (box, -120.0) - box.getBottom()) < 0.01f
+                           && std::abs (LiveView::barTop (box, -60.0) - box.getCentreY()) < 0.01f,
+                       "the Harmonics view's axis: 0 dB at the top, -60 dB in the middle, -120 dB at the bottom");
+            }
+
+            inspector.liveGraph = InspectorProcessor::LiveGraph::spectrum;
+
+            // Snapshot: a PNG of the open panel (Live here: the spectrum's orange is in it), or of the whole window when
+            // no panel is open.
+            {
+                const auto folder = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("inspector-check-snapshot");
+                folder.deleteRecursively();
+                inspector.panel = InspectorProcessor::Panel::live;
+                std::unique_ptr<juce::AudioProcessorEditor> editor (inspector.createEditorAndMakeActive());
+                auto* window = dynamic_cast<InspectorEditor*> (editor.get());
+
+                auto liveHeight = 0;
+
+                if (auto* live = findChild<LiveView> (*editor))
+                {
+                    live->update();
+                    liveHeight = live->getHeight();
+                }
+
+                const auto liveFile = window != nullptr ? window->saveSnapshot (folder) : juce::File();
+                const auto liveImage = juce::ImageFileFormat::loadFrom (liveFile);
+                int orange = 0;
+
+                for (int y = 0; y < liveImage.getHeight(); ++y)
+                    for (int x = 0; x < liveImage.getWidth(); ++x)
+                    {
+                        const auto c = liveImage.getPixelAt (x, y);
+                        orange += c.getRed() > 200 && c.getGreen() > 100 && c.getGreen() < 190 && c.getBlue() < 110 ? 1 : 0;
+                    }
+
+                const auto windowWidth = editor->getWidth();
+                closeWindow (inspector, editor);
+                inspector.panel = InspectorProcessor::Panel::none;
+                editor.reset (inspector.createEditorAndMakeActive());
+                window = dynamic_cast<InspectorEditor*> (editor.get());
+                const auto wholeFile = window != nullptr ? window->saveSnapshot (folder) : juce::File();
+                const auto wholeImage = juce::ImageFileFormat::loadFrom (wholeFile);
+                const auto wholeOk = wholeImage.getWidth() == editor->getWidth() && wholeImage.getHeight() == editor->getHeight();
+                closeWindow (inspector, editor);
+                inspector.panel = InspectorProcessor::Panel::live;
+
+                check (liveImage.getWidth() == windowWidth && liveHeight > 0 && liveImage.getHeight() == liveHeight && orange > 100
+                           && wholeOk && liveFile.isAChildOf (folder),
+                       "Snapshot: the Live panel " + juce::String (liveImage.getWidth()) + " x " + juce::String (liveImage.getHeight())
+                           + " with " + juce::String (orange) + " orange pixels; with no panel the whole window ("
+                           + (wholeOk ? "yes" : "no") + ") (expected " + juce::String (windowWidth) + " x "
+                           + juce::String (liveHeight) + ", over 100, yes)");
+                folder.deleteRecursively();
             }
         }
     }
@@ -641,6 +1427,42 @@ int main (int argc, char* argv[])
                    + juce::String (toneDb (twoTones, 1200.0), 3) + " dBFS, peak " + juce::String (peakDb, 3)
                    + " (expected -26.021 each, peak -20)");
 
+        const auto smpte = render (SignalGenerator::Kind::smpte, 1.0);
+        const auto smpteLow = [&smpte] (double hz)
+        {
+            const auto n = 32768;  // bins of 1.5 Hz: 60 Hz is far from its neighbours
+            return analysis::toDb (analysis::sineAmplitude (analysis::spectrum (smpte.data() + smpte.size() - n, n, rate), hz));
+        };
+        const auto smptePeak = analysis::toDb (analysis::peak (smpte.data(), (int) smpte.size()));
+        check (std::abs (smpteLow (60.0) + 21.938) < 0.01 && std::abs (smpteLow (7000.0) + 33.979) < 0.01 && smptePeak <= -20.0,
+               "SMPTE at -20 dBFS: 60 Hz " + juce::String (smpteLow (60.0), 3) + ", 7 kHz " + juce::String (smpteLow (7000.0), 3)
+                   + " dBFS, peak " + juce::String (smptePeak, 3) + " (expected -21.938 = 4/5, -33.979 = 1/5, at most -20)");
+
+        // Square, saw and triangle at 1100 Hz (48000 / 1100 is not whole, so the wave's own aliasing lands between its
+        // harmonics): the fundamental and one harmonic against their Fourier series. PolyBLEP softens the corners over
+        // one sample on each side: square and saw still alias at about -40 dB (and lose 0.12 dB at H3), fine for the
+        // scope they are for; the triangle needs nothing (-57 dB).
+        generator.hz = 1100.0;
+
+        for (const auto& [kind, name, fundamental, order, harmonic] :
+             { std::tuple { SignalGenerator::Kind::square, "square", 4.0 / juce::MathConstants<double>::pi, 3, 1.0 / 3.0 },
+               std::tuple { SignalGenerator::Kind::saw, "saw", 2.0 / juce::MathConstants<double>::pi, 2, 0.5 },
+               std::tuple { SignalGenerator::Kind::triangle, "triangle", 8.0 / std::pow (juce::MathConstants<double>::pi, 2.0), 3, 1.0 / 9.0 } })
+        {
+            const auto wave = render (kind, 0.5);
+            const auto spectrum = analysis::spectrum (wave.data() + wave.size() - 8192, 8192, rate);
+            const auto h = analysis::harmonics (spectrum, 1100.0, 20000.0);
+            const auto expectedDb = -20.0 + 20.0 * std::log10 (fundamental), expectedHarmonic = 20.0 * std::log10 (harmonic);
+            const auto measuredDb = analysis::toDb (h.fundamental), measuredHarmonic = h.db[(size_t) order - 2];
+            const auto mirrored = h.mirrored.empty() ? -200.0 : h.mirrored.front().db;
+            check (std::abs (measuredDb - expectedDb) < 0.05 && std::abs (measuredHarmonic - expectedHarmonic) < 0.2 && mirrored < -38.0,
+                   juce::String (name) + " 1100 Hz at -20 dBFS: fundamental " + juce::String (measuredDb, 3) + " dBFS (expected "
+                       + juce::String (expectedDb, 3) + "), H" + juce::String (order) + " " + juce::String (measuredHarmonic, 2)
+                       + " dB (expected " + juce::String (expectedHarmonic, 2) + "), loudest mirrored " + juce::String (mirrored, 1)
+                       + " dB (expected within 0.05, 0.2 and below -38)");
+        }
+
+        generator.hz = 1000.0;
         const auto ramp = render (SignalGenerator::Kind::ramp, 6.0);
         juce::String rampText;
         double rampError = 0.0;
@@ -742,7 +1564,7 @@ int main (int argc, char* argv[])
             setParameter (*testFx, "Latency", 100.0f / 4800.0f);
             play (inspector);
             play (inspector);  // prepared again: the latency is there now
-            inspector.liveScope = true;
+            inspector.liveGraph = InspectorProcessor::LiveGraph::scope;
             {
                 LiveView view (inspector);
                 view.setSize (900, 276);
@@ -796,7 +1618,7 @@ int main (int argc, char* argv[])
                        "scope axes: the peak 45% of the box above the middle, the first sample at the left, the last at the right");
             }
 
-            inspector.liveScope = false;
+            inspector.liveGraph = InspectorProcessor::LiveGraph::spectrum;
             setParameter (*testFx, "Latency", 0.0f);
             play (inspector);
             play (inspector);
@@ -856,6 +1678,23 @@ int main (int argc, char* argv[])
             const auto flat = worstResponseError (r, [] (double) { return -6.0; });
             check (flat.db < 0.01, "small-signal response is flat at -6 dB: off by at most " + juce::String (flat.db, 4)
                                        + " dB from 20 Hz to 15 kHz (expected below 0.01)");
+
+            // The noise response is lined up by the latency too: flat at -6 dB, coherence 1.
+            {
+                double worst = 0.0, lowest = 1.0;
+
+                for (const auto& n : r.noiseResponses)
+                    for (size_t i = 0; i < r.responseHz.size(); ++i)
+                        if (r.responseHz[i] >= 50.0 && r.responseHz[i] <= 15000.0)
+                        {
+                            worst = std::max (worst, std::abs (n.db[i] + 6.0));
+                            lowest = std::min (lowest, n.coherence[i]);
+                        }
+
+                check (r.noiseResponses.size() == 2 && worst < 0.01 && lowest > 0.9999,
+                       "noise responses after 100 samples of latency: off -6 dB by at most " + juce::String (worst, 4)
+                           + " dB, coherence at least " + juce::String (lowest, 5) + ", 50 Hz to 15 kHz (expected below 0.01, above 0.9999)");
+            }
 
             // The latency is taken off: no phase turn, no group delay, and the impulse at 0 ms.
             double worstPhase = 0.0, worstDelay = 0.0;
@@ -1064,10 +1903,137 @@ int main (int argc, char* argv[])
                            + " dB, the side at most " + juce::String (loudestSide, 1) + " dB; the numbers say \"mono out\"");
             }
 
+            {
+                // Quick (for Repeat quickly): only the click and the -40 dBFS sweep, the response as exact as the full one.
+                measure::Settings quickSettings;
+                quickSettings.quick = true;
+                const auto quick = inspector.measureNow (quickSettings, nullptr);
+                const auto error = worstResponseError (quick, [] (double hz) { return testFxEqDb (hz, 48000.0); });
+                check (quick.levelResponses.size() == 1 && quick.levelSweeps.empty() && quick.aliasingSweep.inHz.empty()
+                           && quick.noiseResponses.empty() && ! quick.model.found && ! quick.phaseDeg.empty() && error.db < 0.05
+                           && quick.summary().contains ("Quick measuring"),
+                       "quick: " + juce::String ((int) quick.levelResponses.size()) + " sweep, "
+                           + juce::String ((int) quick.levelSweeps.size()) + " level sweeps, response off the exact filter by "
+                           + juce::String (error.db, 4) + " dB, phase " + (quick.phaseDeg.empty() ? "missing" : "there")
+                           + " (expected 1, 0, below 0.05, there)");
+
+                // It repeats after a finished quick measurement only: not after a full one, not after Cancel.
+                auto cancelled = quick;
+                cancelled.cancelled = true;
+                check (MeasurePanel::shouldRepeat (true, quick) && ! MeasurePanel::shouldRepeat (false, quick)
+                           && ! MeasurePanel::shouldRepeat (true, eq48) && ! MeasurePanel::shouldRepeat (true, cancelled),
+                       "Repeat quickly starts the next one after a finished quick measurement only");
+
+                // Speed: fast (offline: the plugin is told so) against 4 x real time (paced by the clock, the plugin told
+                // it runs in real time). The same numbers either way. The quick measuring plays about 8 s of audio.
+                const auto timed = [&inspector] (double speed, bool& offline)
+                {
+                    measure::Settings settings;
+                    settings.quick = true;
+                    settings.speed = speed;
+                    const auto start = juce::Time::getMillisecondCounterHiRes();
+                    const auto result = inspector.measureNow (settings, [&] (double)
+                    {
+                        offline = inspector.getPlugin()->isNonRealtime();
+                        return true;
+                    });
+                    return std::pair { result, (juce::Time::getMillisecondCounterHiRes() - start) / 1000.0 };
+                };
+
+                auto fastOffline = false, slowOffline = true;
+                const auto [fast, fastSeconds] = timed (0.0, fastOffline);
+                const auto [slow, slowSeconds] = timed (4.0, slowOffline);
+                const auto audioSeconds = (1.0 + 0.05 + 6.0 + 1.0);
+                check (fastOffline && ! slowOffline && fastSeconds < 1.0 && slowSeconds > audioSeconds / 4.0 - 0.05
+                           && slowSeconds < audioSeconds / 4.0 + 1.5 && fast.responseDb == slow.responseDb,
+                       "speed: fast took " + juce::String (fastSeconds, 2) + " s (told offline: " + (fastOffline ? "yes" : "no")
+                           + "), 4 x real time " + juce::String (slowSeconds, 2) + " s (told offline: " + (slowOffline ? "yes" : "no")
+                           + "), the same response (" + (fast.responseDb == slow.responseDb ? "yes" : "no") + ") (expected below 1 s, yes, about "
+                           + juce::String (audioSeconds / 4.0, 1) + " s, no, yes)");
+            }
+
             check (! eq48.clipsEnoughToSplit() && eq48.loudCompressionDb < 0.05 && eq48.eqChangeDb < 0.05,
                    "EQ alone, sweeps from -40 to 0 dBFS: gain drops " + juce::String (eq48.loudCompressionDb, 3)
                        + " dB, shape changes " + juce::String (eq48.eqChangeDb, 3)
                        + " dB: \"hardly clips, can not be told\" (expected below 0.05 and 0.05)");
+
+            std::cout << "Graphs: zoom and pan\n";
+            {
+                const auto near = [] (double a, double b) { return std::abs (a - b) < 0.01; };
+                Plot plot;
+                plot.setSize (900, 450);
+                const auto fillPlain = [&plot]
+                {
+                    plot.clear();
+                    plot.xLabel = "x";
+                    plot.yLabel = "y";
+                    plot.xMin = 0.0;
+                    plot.xMax = 10.0;
+                    plot.yMin = 0.0;
+                    plot.yMax = 10.0;
+                    plot.xTicks = ticksBetween (0.0, 10.0, 2.0);
+                    plot.yTicks = plot.xTicks;
+                };
+
+                // A rectangle dragged down and right, from (2, 8) to (4, 6): exactly that on show, ticks inside it.
+                fillPlain();
+                const auto area = plot.plotArea();
+                plot.dragZoom ({ plot.xFor (2.0), plot.yFor (8.0) }, { plot.xFor (4.0), plot.yFor (6.0) });
+                auto ticksInside = plot.shownXTicks().size() >= 3;
+
+                for (const auto t : plot.shownXTicks())
+                    ticksInside = ticksInside && t >= 2.0 - 1e-9 && t <= 4.0 + 1e-9;
+
+                const auto zoomed = plot.isZoomed() && near (plot.xFor (2.0), area.getX()) && near (plot.xFor (4.0), area.getRight())
+                                    && near (plot.yFor (8.0), area.getY()) && near (plot.yFor (6.0), area.getBottom()) && ticksInside;
+
+                // Filled again with the same axes (a new measurement): it stays. Dragged up and left: all of it again.
+                fillPlain();
+                const auto kept = plot.isZoomed() && near (plot.xFor (2.0), area.getX());
+                plot.dragZoom ({ area.getRight() - 10.0f, area.getBottom() - 10.0f }, { area.getX() + 10.0f, area.getY() + 10.0f });
+                const auto whole = ! plot.isZoomed() && near (plot.xFor (0.0), area.getX());
+
+                // The wheel below the graph moves x by a tenth (0.25 of a step); with Ctrl, left of it, it zooms y to 1..9.
+                plot.wheel ({ area.getCentreX(), area.getBottom() + 10.0f }, 0.25f, false);
+                const auto moved = near (plot.xValue (area.getX()), 1.0) && near (plot.xValue (area.getRight()), 11.0);
+                plot.wheel ({ area.getX() - 10.0f, area.getCentreY() }, 0.25f, true);
+                const auto zoomedY = near (plot.yValue (area.getY()), 9.0) && near (plot.yValue (area.getBottom()), 1.0);
+
+                // Other axes in the same place (another graph): the zoom goes.
+                plot.xLabel = "seconds";
+                const auto dropped = ! plot.isZoomed() && near (plot.xFor (0.0), area.getX());
+
+                check (zoomed && kept && whole && moved && zoomedY && dropped,
+                       juce::String ("zoom: a dragged rectangle (") + (zoomed ? "yes" : "NO") + "), kept on new data (" + (kept ? "yes" : "NO")
+                           + "), all again up-left (" + (whole ? "yes" : "NO") + "), the wheel moves x (" + (moved ? "yes" : "NO")
+                           + ") and zooms y with Ctrl (" + (zoomedY ? "yes" : "NO") + "), gone with other axes (" + (dropped ? "yes" : "NO") + ")");
+            }
+            {
+                // The EQ's response zoomed to 500 Hz - 2 kHz on its log axis: 1 kHz in the middle, the line still where
+                // the axes put the measured value, and log ticks that include 1 kHz.
+                Plot plot;
+                plot.setSize (900, 450);
+                plots::response (plot, eq48);
+                plot.zoomTo (500.0, 2000.0, 0.0, 12.0);
+                const auto image = plot.createComponentSnapshot (plot.getLocalBounds(), false, 1.0f);
+                const auto area = plot.plotArea();
+                const auto x = plot.xFor (1000.0), y = plot.yFor (responseAt (eq48, 1000.0));
+                auto onLine = false;
+
+                for (int dy = -2; dy <= 2 && ! onLine; ++dy)
+                {
+                    const auto c = image.getPixelAt (juce::roundToInt (x), juce::roundToInt (y) + dy);
+                    onLine = c.getRed() > 200 && c.getGreen() > 110 && c.getGreen() < 190 && c.getBlue() < 90;
+                }
+
+                const auto ticks = plot.shownXTicks();
+                check (std::abs (x - area.getCentreX()) < 0.01f && onLine && std::find (ticks.begin(), ticks.end(), 1000.0) != ticks.end()
+                           && ticks.front() >= 500.0 && ticks.back() <= 2000.0,
+                       "zoomed response (500 Hz - 2 kHz): 1 kHz at the middle (" + juce::String (x - area.getCentreX(), 3)
+                           + " px off), the line at " + juce::String (responseAt (eq48, 1000.0), 2) + " dB there ("
+                           + (onLine ? "yes" : "NO") + "), " + juce::String ((int) ticks.size()) + " ticks from "
+                           + juce::String (ticks.empty() ? 0.0 : ticks.front()) + " to " + juce::String (ticks.empty() ? 0.0 : ticks.back()) + " Hz");
+            }
 
             std::cout << "Results view: the EQ's response graph\n";
             {
@@ -1201,6 +2167,75 @@ int main (int argc, char* argv[])
                    "Clip alone, sweeps from -40 to 0 dBFS: gain drops " + juce::String (clip.loudCompressionDb, 2)
                        + " dB, shape changes " + juce::String (clip.eqChangeDb, 3)
                        + " dB: \"any EQ is after the clipping\" (expected at least 3, below 1)");
+
+            std::cout << "Measure: white noise response and coherence\n";
+            {
+                // EQ alone: a filter, so the noise response is the filter and the coherence is 1.
+                double worstEq = 0.0, lowestEqCoherence = 1.0, worstEqAt = 0.0;
+
+                for (const auto& n : eq48.noiseResponses)
+                    for (size_t i = 0; i < eq48.responseHz.size(); ++i)
+                        if (eq48.responseHz[i] >= 100.0 && eq48.responseHz[i] <= 15000.0)
+                        {
+                            const auto miss = std::abs (n.db[i] - testFxEqDb (eq48.responseHz[i], rate));
+
+                            if (miss > worstEq)
+                            {
+                                worstEq = miss;
+                                worstEqAt = eq48.responseHz[i];
+                            }
+
+                            lowestEqCoherence = std::min (lowestEqCoherence, n.coherence[i]);
+                        }
+
+                check (eq48.noiseResponses.size() == 2 && worstEq < 0.1 && lowestEqCoherence > 0.999,
+                       "EQ: noise responses (-40 and 0 dBFS) off the exact filter by at most " + juce::String (worstEq, 3)
+                           + " dB (at " + juce::String (worstEqAt, 0) + " Hz), coherence at least " + juce::String (lowestEqCoherence, 5)
+                           + ", 100 Hz to 15 kHz (expected below 0.1 and above 0.999)");
+
+                // Clip: for uniform noise up to +-A through clip (4 x) at +-0.5, the best straight line has the gain
+                // E[x f(x)] / E[x^2], and coherence g^2 E[x^2] / E[f(x)^2], the same at every frequency (the clip has no
+                // memory). Worked out exactly here (the integrals in closed form). Single points scatter: at coherence
+                // 0.81 a fifth of the output looks like noise to the straight line, and the narrow low bands hold few
+                // bins (1.07 dB at worst; the same every run, the noise has a fixed seed).
+                const auto expectFor = [] (double peak)
+                {
+                    const auto c = std::min (peak, 0.125);  // where the clip starts (4 x = 0.5), or the peak if it never clips
+                    const auto exf = (4.0 * c * c * c / 3.0 + 0.25 * (peak * peak - c * c)) / peak;
+                    const auto eff = (16.0 * c * c * c / 3.0 + 0.25 * (peak - c)) / peak;
+                    const auto exx = peak * peak / 3.0;
+                    const auto g = exf / exx;
+                    return std::pair { 20.0 * std::log10 (g), g * g * exx / eff };
+                };
+
+                juce::String text;
+                auto ok = clip.noiseResponses.size() == 2;
+
+                for (const auto& n : clip.noiseResponses)
+                {
+                    double sum = 0.0, coherenceSum = 0.0, worst = 0.0;
+                    int count = 0;
+                    const auto [expectedDb, expectedCoherence] = expectFor (std::pow (10.0, n.levelDb / 20.0));
+
+                    for (size_t i = 0; i < clip.responseHz.size(); ++i)
+                        if (clip.responseHz[i] >= 200.0 && clip.responseHz[i] <= 15000.0)
+                        {
+                            sum += n.db[i];
+                            coherenceSum += n.coherence[i];
+                            worst = std::max (worst, std::abs (n.db[i] - expectedDb));
+                            ++count;
+                        }
+
+                    const auto mean = sum / std::max (1, count), meanCoherence = coherenceSum / std::max (1, count);
+                    ok = ok && std::abs (mean - expectedDb) < 0.05 && worst < 1.5 && std::abs (meanCoherence - expectedCoherence) < 0.01;
+                    text << juce::String (n.levelDb, 0) << " dBFS: " << juce::String (mean, 3) << " dB (exact "
+                         << juce::String (expectedDb, 3) << ", worst point " << juce::String (worst, 2) << " off), coherence "
+                         << juce::String (meanCoherence, 4) << " (exact " << juce::String (expectedCoherence, 4) << ")  ";
+                }
+
+                check (ok, "Clip, white noise, 200 Hz to 15 kHz: " + text
+                               + "(expected the mean within 0.05 dB, every point within 1.5 dB, coherence within 0.01)");
+            }
 
             std::cout << "Measure: EQ clip EQ (that EQ, clip (4 x), low-pass 3 kHz): where is the EQ?\n";
             setMode (*testFx, "EQ clip EQ");
@@ -1362,6 +2397,37 @@ int main (int argc, char* argv[])
                 check (text.contains ("B (held") && text.fromFirstOccurrenceOf ("B (held", false, false).contains (eq48.summary().upToFirstOccurrenceOf ("\n", false, false))
                            && text.fromFirstOccurrenceOf ("B (held", false, false).contains ("Model:"),
                        "the Numbers tab has B's numbers after A's");
+
+                // A - B: one line, A's response minus B's at every point (the same points here), on an axis around it.
+                view.setDifference (true);
+                auto exactDifference = plot.series.size() == 1 && plot.series[0].points.size() == split.responseDb.size();
+                auto lowest = 1e30, highest = -1e30;
+
+                for (size_t i = 0; exactDifference && i < plot.series[0].points.size(); ++i)
+                {
+                    const auto expected = split.responseDb[i] - eq48.responseDb[i];
+                    exactDifference = std::abs (plot.series[0].points[i].y - expected) < 1e-9;
+                    lowest = std::min (lowest, expected);
+                    highest = std::max (highest, expected);
+                }
+
+                check (exactDifference && plot.title.startsWith ("A - B") && plot.yMin <= lowest && plot.yMax >= highest,
+                       "Show A - B: the response graph is A minus B at every point, " + juce::String (lowest, 1) + " to "
+                           + juce::String (highest, 1) + " dB, inside the axis " + juce::String (plot.yMin, 1) + " to "
+                           + juce::String (plot.yMax, 1));
+
+                // Between B's points: B goes from (0, 0) to (4, 8), A is 10 at 1, 2 and 3: A - B is 8, 6, 4.
+                Plot plotA, plotB;
+                plotA.series.push_back ({ {}, juce::Colours::orange, { { 1.0, 10.0 }, { 2.0, 10.0 }, { 3.0, 10.0 } } });
+                plotB.series.push_back ({ {}, juce::Colours::orange, { { 0.0, 0.0 }, { 4.0, 8.0 } } });
+                plots::difference (plotA, plotB, "test");
+                const auto& d = plotA.series[0].points;
+                check (d.size() == 3 && d[0].y == 8.0 && d[1].y == 6.0 && d[2].y == 4.0,
+                       "A - B reads B between its points: " + juce::String (d[0].y) + ", " + juce::String (d[1].y) + ", "
+                           + juce::String (d[2].y) + " (expected 8, 6, 4)");
+
+                view.setDifference (false);
+                check (plot.series.size() == 2, "Show A - B off: B is back under A (" + juce::String ((int) plot.series.size()) + " lines)");
 
                 view.setHeld (nullptr);
                 check (plot.series.size() == 1 && ! plot.series[0].dashed && ! plot.note.contains ("B ="),
@@ -1544,9 +2610,54 @@ int main (int argc, char* argv[])
                            + juce::String (juce::roundToInt (clip.aliasingPeakHz)) + " Hz (exact DFT: "
                            + juce::String (exactAliasing, 2) + " dB, at " + juce::String (strongest * 1000) + " Hz)");
 
+                // SMPTE IMD: 60 Hz and 7 kHz both repeat every 2400 samples at 48 kHz (a 20 Hz grid), so the exact DFT
+                // of one sampled period of clip (4 x (0.8 sin 60 + 0.2 sin 7000)) is the expected answer.
+                {
+                    juce::String text;
+                    auto ok = clip.smpte.size() == measure::intermodLevelsDb.size() && ! eq48.smpte.empty();
+
+                    for (const auto& m : clip.smpte)
+                    {
+                        const auto amplitude = std::pow (10.0, m.levelDb / 20.0);
+                        std::vector<float> y (2400);
+
+                        for (int i = 0; i < 2400; ++i)
+                        {
+                            const auto x = (float) (amplitude * (0.8 * std::sin (juce::MathConstants<double>::twoPi * 60.0 * i / 48000.0)
+                                                                 + 0.2 * std::sin (juce::MathConstants<double>::twoPi * 7000.0 * i / 48000.0)));
+                            y[(size_t) i] = juce::jlimit (-0.5f, 0.5f, 4.0f * x);
+                        }
+
+                        const auto at = [&y] (double hz)
+                        {
+                            std::complex<double> sum;
+
+                            for (int i = 0; i < 2400; ++i)
+                                sum += (double) y[(size_t) i] * std::polar (1.0, -juce::MathConstants<double>::twoPi * hz * i / 48000.0);
+
+                            return 2.0 * std::abs (sum) / 2400.0;
+                        };
+
+                        double sidebands = 0.0;
+
+                        for (int k = 1; k <= 10; ++k)
+                            sidebands += std::pow (at (7000.0 - 60.0 * k), 2.0) + std::pow (at (7000.0 + 60.0 * k), 2.0);
+
+                        const auto exact = 100.0 * std::sqrt (sidebands) / at (7000.0);
+                        ok = ok && std::abs (m.imdPercent - exact) < 0.01 * exact + 0.001;
+                        text << juce::String (m.levelDb, 0) << " dBFS: " << juce::String (m.imdPercent, 3) << "% (exact "
+                             << juce::String (exact, 3) << ")  ";
+                    }
+
+                    ok = ok && eq48.smpte.back().imdPercent < 0.001;
+                    check (ok, "Clip, SMPTE IMD (60 Hz + 7 kHz, 4:1): " + text + "; EQ alone "
+                                   + juce::String (eq48.smpte.empty() ? -1.0 : eq48.smpte.back().imdPercent, 5)
+                                   + "% (expected within 1%, and below 0.001%)");
+                }
+
                 // Harmonics by frequency from the 0 dBFS sweep, against the level sweep's exact H3 at 1 kHz.
                 const auto& h = clip.harmonicResponses.back();
-                const auto h3 = valueNear (h.h3.hz, h.h3.db, 1000.0), h2 = valueNear (h.h2.hz, h.h2.db, 1000.0);
+                const auto h3 = valueNear (h.orders[1].hz, h.orders[1].db, 1000.0), h2 = valueNear (h.orders[0].hz, h.orders[0].db, 1000.0);
                 const auto exactH3 = exactClip (1000.0, 0.0, rate).harmonicsDb[1];
                 // No H2 in a symmetric clip, but this hard clip's aliasing and other harmonics leak into H2's window
                 // at about -57 dB.
@@ -1554,17 +2665,37 @@ int main (int argc, char* argv[])
                        "Clip, from the 0 dBFS sweep at 1 kHz: H3 " + juce::String (h3, 2) + " dB, H2 " + juce::String (h2, 1)
                            + " dB (the steady sine's exact H3 " + juce::String (exactH3, 2) + " dB; no H2: below -50)");
 
+                // H4 to H7 too: H5 and H7 against the exact DFT; H4 and H6 are not there, so any level is leakage. THD
+                // (H2 to H7) against the exact one. The sweep method reads a hard clip without oversampling a little
+                // low at the high orders (aliasing leaks into the harmonic windows): H7 0.6 dB.
+                {
+                    const auto exact = exactClip (1000.0, 0.0, rate);
+                    const auto at = [&h] (int k) { return valueNear (h.orders[(size_t) k - 2].hz, h.orders[(size_t) k - 2].db, 1000.0); };
+                    double exactPower = 0.0;
+
+                    for (int k = 2; k <= 7; ++k)
+                        exactPower += std::pow (10.0, exact.harmonicsDb[(size_t) k - 2] / 10.0);
+
+                    const auto thd = valueNear (h.thd.hz, h.thd.db, 1000.0), exactThd = 10.0 * std::log10 (exactPower);
+                    check (h.orders.size() == 6 && std::abs (at (5) - exact.harmonicsDb[3]) < 1.0 && std::abs (at (7) - exact.harmonicsDb[5]) < 1.0
+                               && at (4) < -40.0 && at (6) < -40.0 && std::abs (thd - exactThd) < 0.3,
+                           "Clip, 0 dBFS sweep at 1 kHz: H5 " + juce::String (at (5), 2) + " (exact " + juce::String (exact.harmonicsDb[3], 2)
+                               + "), H7 " + juce::String (at (7), 2) + " (exact " + juce::String (exact.harmonicsDb[5], 2) + "), H4 "
+                               + juce::String (at (4), 1) + ", H6 " + juce::String (at (6), 1) + " dB, THD (H2-H7) " + juce::String (thd, 2)
+                               + " dB (exact " + juce::String (exactThd, 2) + ") (expected within 1 dB, H4 and H6 below -40, THD within 0.3)");
+                }
+
                 // A linear plugin makes none of these.
                 auto eqH = -200.0;
 
                 for (const auto& response : eq48.harmonicResponses)
-                    eqH = std::max ({ eqH, valueNear (response.h2.hz, response.h2.db, 1000.0),
-                                      valueNear (response.h3.hz, response.h3.db, 1000.0) });
+                    for (const auto& order : response.orders)
+                        eqH = std::max (eqH, valueNear (order.hz, order.db, 1000.0));
 
                 // "Not harmonics" can not go below about -88 dB: the window's side lobes (-92 dB each), added up.
                 check (eq48.intermod.back().imdPercent < 0.001 && eq48.aliasingDb < -85.0 && eqH < -80.0 && eq48.noiseRmsDb <= -199.0,
                        "EQ: IMD " + juce::String (eq48.intermod.back().imdPercent, 5) + "%, not harmonics "
-                           + juce::String (eq48.aliasingDb, 1) + " dB, H2/H3 at most " + juce::String (eqH, 1)
+                           + juce::String (eq48.aliasingDb, 1) + " dB, H2 to H7 at most " + juce::String (eqH, 1)
                            + " dB, noise " + (eq48.noiseRmsDb <= -199.0 ? juce::String ("none") : juce::String (eq48.noiseRmsDb, 1))
                            + " (expected below 0.001%, -85 dB, -80 dB, none)");
             }
@@ -1587,6 +2718,38 @@ int main (int argc, char* argv[])
                        "Compressor: attack " + (comp.attackMs ? juce::String (*comp.attackMs, 2) : juce::String ("none"))
                            + " ms, release " + (comp.releaseMs ? juce::String (*comp.releaseMs, 1) : juce::String ("none"))
                            + " ms (expected 10 and " + juce::String (release, 1) + ": time constants 10 and 200 ms)");
+            }
+
+            {
+                // Settable dynamics: steps -50 -> 0 -> -50 dBFS for 0.3 / 0.8 / 1.5 s, level sweeps -80 to 0 dBFS.
+                // At 0 dBFS peak (-3.01 dB RMS) the compressor takes 3/4 of the 19.99 dB over -23 off: 14.99 dB.
+                measure::Settings dynamics;
+                dynamics.stepLowDb = -50.0;
+                dynamics.stepHighDb = 0.0;
+                dynamics.stepLowSeconds = 0.3;
+                dynamics.stepHighSeconds = 0.8;
+                dynamics.stepBackSeconds = 1.5;
+                dynamics.sweepFromDb = -80;
+                dynamics.sweepToDb = 0;
+                const auto custom = inspector.measureNow (dynamics, nullptr);
+                const auto reduction = 0.75 * (10.0 * std::log10 (0.5) + 23.0);
+                const auto atOnce = reduction * std::exp (-0.005 / 0.2), afterBack = reduction * std::exp (-(1.5 - 0.03) / 0.2);
+                const auto release = 200.0 * std::log (atOnce / (atOnce - (1.0 - std::exp (-1.0)) * (atOnce - afterBack)));
+                const auto* sweep = findSweep (custom, 1000.0);
+                const auto top = sweep != nullptr && ! sweep->points.empty() ? sweep->points.back().gainDb - sweep->smallSignalGainDb : 0.0;
+                Plot stepsPlot;
+                plots::steps (stepsPlot, custom);
+                check (std::abs (custom.stepUpSettledDb + reduction) < 0.05 && custom.attackMs && std::abs (*custom.attackMs - 10.0) < 0.5
+                           && custom.releaseMs && std::abs (*custom.releaseMs - release) < 1.0 && sweep != nullptr
+                           && sweep->points.size() == 81 && sweep->points.front().inDb == -80.0 && std::abs (top + reduction) < 0.1
+                           && std::abs (stepsPlot.xMax - 2.6) < 1e-9 && custom.summary().contains ("Steps -50 -> 0 -> -50 dBFS"),
+                       "Compressor, steps -50 -> 0 -> -50 dBFS (0.3 / 0.8 / 1.5 s): settles at " + juce::String (custom.stepUpSettledDb, 3)
+                           + " dB, attack " + (custom.attackMs ? juce::String (*custom.attackMs, 2) : juce::String ("none"))
+                           + " ms, release " + (custom.releaseMs ? juce::String (*custom.releaseMs, 1) : juce::String ("none"))
+                           + " ms; level sweep -80 to 0 dBFS: " + juce::String (sweep != nullptr ? (int) sweep->points.size() : 0)
+                           + " points, at 0 dBFS " + juce::String (top, 3) + " dB against small signals; steps graph "
+                           + juce::String (stepsPlot.xMax, 1) + " s (expected " + juce::String (-reduction, 3) + ", 10, "
+                           + juce::String (release, 1) + ", 81, " + juce::String (-reduction, 3) + ", 2.6 s)");
             }
 
             setMode (*testFx, "Gate");
@@ -1642,6 +2805,38 @@ int main (int argc, char* argv[])
                            + " dB, back with " + (bias.recoveryMs ? juce::String (*bias.recoveryMs, 1) + " ms" : juce::String ("none"))
                            + " (expected " + juce::String (first, 3) + " dB and " + juce::String (expectedMs, 1)
                            + " ms: the bias goes with 100 ms, the gain with about half that)");
+                // Even and odd harmonics together: at a steady 0 dBFS the bias settles at b = -0.5 x RMS = -0.354, so the
+                // curve is tanh (4 x + b) - tanh (b), whose harmonics at 1 kHz come from the DFT of one period. H6 and H7
+                // are about as loud here, and only 0.12 s apart in the sweep: each must come through its own window.
+                {
+                    const auto b = -0.5 * std::sqrt (0.5);
+                    std::complex<double> f[8];
+
+                    for (int i = 0; i < 4800; ++i)
+                    {
+                        const auto theta = juce::MathConstants<double>::twoPi * i / 4800.0;
+                        const auto y = std::tanh (4.0 * std::sin (theta) + b) - std::tanh (b);
+
+                        for (int k = 1; k <= 7; ++k)
+                            f[k] += y * std::polar (1.0, -k * theta);
+                    }
+
+                    const auto& h = bias.harmonicResponses.back();
+                    juce::String text;
+                    double worst = 0.0;
+
+                    for (int k = 2; k <= 7; ++k)
+                    {
+                        const auto exact = 20.0 * std::log10 (std::abs (f[k]) / std::abs (f[1]));
+                        const auto measured = valueNear (h.orders[(size_t) k - 2].hz, h.orders[(size_t) k - 2].db, 1000.0);
+                        worst = std::max (worst, std::abs (measured - exact));
+                        text << "H" << k << " " << juce::String (measured, 2) << " (" << juce::String (exact, 2) << ")  ";
+                    }
+
+                    check (worst < 1.0, "Bias shift, 0 dBFS sweep at 1 kHz: " + text + "dB, at most " + juce::String (worst, 2)
+                                            + " dB off the steady curve's exact ones (expected below 1)");
+                }
+
                 check (bias.afterLoudThdPercent > 5.0 * bias.aloneThdPercent,
                        "Bias shift: the soft note's THD right after loud " + juce::String (bias.afterLoudThdPercent, 2)
                            + "%, alone " + juce::String (bias.aloneThdPercent, 3) + "% (expected over 5 times)");
@@ -1694,6 +2889,31 @@ int main (int argc, char* argv[])
                            + juce::String (side, 3) + " dB by at most "
                            + juce::String (l, 4) + ", " + juce::String (rr, 4) + ", " + juce::String (m, 4) + ", "
                            + juce::String (sd, 4) + " dB, 20 Hz to 15 kHz (expected below 0.01 each)");
+
+                // The level sweeps in stereo too: at every level of every sweep, right, mid and side against left by
+                // exactly the same amounts; and the Stereo tab's gain graph draws those numbers.
+                double worstLevels = 0.0;
+                size_t points = 0;
+
+                for (const auto& sweep : wide.levelSweeps)
+                    for (const auto& p : sweep.points)
+                    {
+                        worstLevels = std::max ({ worstLevels, std::abs (p.rightGainDb - p.gainDb - half),
+                                                  std::abs (p.midGainDb - p.gainDb - mid), std::abs (p.sideGainDb - p.gainDb - side) });
+                        ++points;
+                    }
+
+                Plot plot;
+                plots::stereoLevels (plot, wide, true, false);
+                const auto& oneK = wide.levelSweeps[1].points;
+                const auto drawn = plot.series.size() == 2 && plot.series[1].points.size() == oneK.size()
+                                   && plot.series[0].points.back().y == oneK.back().midGainDb
+                                   && plot.series[1].points.back().y == oneK.back().sideGainDb;
+                check (points == 3 * measure::levelSweepDbs().size() && worstLevels < 0.01 && drawn,
+                       "Right gain -6 dB, level sweeps: right, mid and side against left off -6.000, " + juce::String (mid, 3)
+                           + ", " + juce::String (side, 3) + " dB by at most " + juce::String (worstLevels, 4) + " dB over "
+                           + juce::String ((int) points) + " points; the Stereo tab draws mid and side ("
+                           + (drawn ? "yes" : "no") + ") (expected below 0.01, yes)");
             }
 
             setParameter (*testFx, "Right gain", 0.5f);  // 0 dB
@@ -1708,19 +2928,21 @@ int main (int argc, char* argv[])
             play (inspector);
             {
                 juce::String text;
-                auto ok = busy.performance.size() == 5 && wide.performance.size() == 5;
+                const auto sizes = measure::performanceSizes (512);
+                auto ok = sizes == std::vector<int> { 32, 48, 64, 96, 128, 192, 256, 384, 512 }
+                          && busy.performance.size() == sizes.size() && wide.performance.size() == sizes.size();
 
                 for (size_t i = 0; ok && i < busy.performance.size(); ++i)
                 {
                     const auto& b = busy.performance[i];
                     const auto extra = b.medianUs - wide.performance[i].medianUs;
                     const auto share = 100.0 * b.medianUs / (1e6 * b.blockSize / rate);
-                    ok = ok && b.blockSize == 32 << i && extra > 190.0 && extra < 240.0 && std::abs (b.percent - share) < 1e-9
+                    ok = ok && b.blockSize == sizes[i] && extra > 190.0 && extra < 240.0 && std::abs (b.percent - share) < 1e-9
                          && b.worstUs >= b.medianUs;
                     text << b.blockSize << ": +" << juce::String (extra, 1) << " us (" << juce::String (b.percent, 1) << "%)  ";
                 }
 
-                check (ok, "Work 200 us per block, blocks of 32 to 512: " + text
+                check (ok, "Work 200 us per block, blocks of 32, 48, 64 ... 512: " + text
                                + "(expected +190 to +240 us each, the share = median / block time, worst >= median)");
             }
 
@@ -1740,17 +2962,20 @@ int main (int argc, char* argv[])
                                           "curve.png", "harmonics 100 Hz 0 dBFS.png", "harmonics 1000 Hz 0 dBFS.png",
                                           "harmonics 3000 Hz 0 dBFS.png", "steps.csv", "after loud.csv", "gate.csv",
                                           "steps.png", "after loud.png", "gate.png", "harmonics by frequency.csv",
-                                          "intermod.csv", "h2 h3 by frequency.png", "two tones 0 dBFS.png", "aliasing.png",
+                                          "intermod.csv", "h2 to h7 by frequency.png", "thd by frequency.png",
+                                          "thd by frequency.csv", "two tones 0 dBFS.png", "aliasing.png",
+                                          "smpte imd.csv", "smpte imd 0 dBFS.png",
                                           "noise.png", "model.csv", "model levels.csv", "model curve.csv",
                                           "model curve.png", "model response.png", "model gain.png", "model thd.png",
                                           "phase.csv", "impulse.csv", "phase.png", "group delay.png", "impulse.png",
+                                          "noise response.csv", "noise response 0 dBFS.png", "coherence.png",
                                           "aliasing sweep.csv", "aliasing map.png", "aliasing by frequency.png",
                                           "stereo.csv", "stereo left right.png", "stereo mid side.png", "cpu.csv", "cpu.png",
                                           customamp::presetFileName, customamp::irFileName })
                     if (folder.getChildFile (name).getSize() == 0)
                         missing.add (name);
 
-                check (error.isEmpty() && missing.isEmpty(), "writes all 48 files" + (missing.isEmpty() ? juce::String()
+                check (error.isEmpty() && missing.isEmpty(), "writes all 55 files" + (missing.isEmpty() ? juce::String()
                                                                                                          : ", missing: " + missing.joinIntoString (", "))
                                                                  + error);
 
@@ -2021,6 +3246,8 @@ int main (int argc, char* argv[])
         check (inspector.getPlugin() == nullptr && inspector.getLoadError().isNotEmpty(),
                "stays empty and says why: \"" + inspector.getLoadError() + "\"");
     }
+
+    twoChainChecks (testFxFile, repo);
 
     std::cout << (failures == 0 ? "All passed\n" : juce::String (failures) + " failed\n");
     return failures == 0 ? 0 : 1;

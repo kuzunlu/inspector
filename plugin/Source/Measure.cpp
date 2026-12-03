@@ -1,6 +1,7 @@
 #include "Measure.h"
 
 #include "Analysis.h"
+#include "SignalGenerator.h"
 
 #include <juce_dsp/juce_dsp.h>
 
@@ -29,7 +30,7 @@ class Player
 public:
     Player (juce::AudioProcessor& p, const Settings& s, const std::function<bool (double)>& progressToUse, double totalSeconds)
         : plugin (p), settings (s), progress (progressToUse),
-          totalSamples (totalSeconds * s.sampleRate),
+          totalSamples (totalSeconds * s.sampleRate), started (juce::Time::getMillisecondCounterHiRes()),
           buffer (std::max ({ p.getTotalNumInputChannels(), p.getTotalNumOutputChannels(), 1 }), s.blockSize)
     {
     }
@@ -59,6 +60,7 @@ public:
 
             midi.clear();
             plugin.processBlock (work, midi);
+            pace (n);
 
             if (outs > 0)
                 std::copy (work.getReadPointer (0), work.getReadPointer (0) + n, y.data() + start);
@@ -77,6 +79,18 @@ public:
     }
 
     const std::vector<float>& right() const  { return lastRight; }
+
+    // Real-time speeds: wait until the clock has caught up with the audio played so far (done + n samples).
+    void pace (int n) const
+    {
+        if (settings.speed <= 0.0)
+            return;
+
+        const auto due = started + 1000.0 * (done + n) / (settings.sampleRate * settings.speed);
+
+        while (juce::Time::getMillisecondCounterHiRes() < due)
+            juce::Thread::sleep (juce::jmax (0, (int) (due - juce::Time::getMillisecondCounterHiRes()) - 1));
+    }
 
     // How long each processBlock takes (microseconds) on x in blocks of blockSize, after a reset.
     std::vector<double> timeBlocks (const std::vector<float>& x, int blockSize)
@@ -102,6 +116,7 @@ public:
             plugin.processBlock (work, midi);
             const auto after = juce::Time::getHighResolutionTicks();
             us.push_back (1e6 * juce::Time::highResolutionTicksToSeconds (after - before));
+            pace (blockSize);
             done += blockSize;
 
             if (progress != nullptr && ! progress (std::min (1.0, done / totalSamples)))
@@ -115,7 +130,7 @@ private:
     juce::AudioProcessor& plugin;
     Settings settings;
     const std::function<bool (double)>& progress;
-    double totalSamples, done = 0.0;
+    double totalSamples, started, done = 0.0;
     juce::AudioBuffer<float> buffer;
     juce::MidiBuffer midi;
     std::vector<float> lastRight;
@@ -504,47 +519,63 @@ std::vector<double> measureResponse (Player& player, const Settings& s, int late
         }
     }
 
-    // The harmonics' parts: harmonic k is the sweep L ln k seconds early. Shorter windows (about 0.17 s) keep the
-    // neighbours out: H2 and H3 are L ln 1.5 = 0.32 s apart. The fundamental is read with the same window, so both
-    // are smoothed alike.
-    const auto shortOrder = nextPowerOfTwoOrder ((size_t) (0.17 * rate));
-    const auto shortLength = (size_t) 1 << shortOrder;
-    const auto shortPart = [&] (const std::vector<float>& ir, double peak)
+    // The harmonics' parts: harmonic k is the sweep L ln k seconds early, read through a window of about 0.17 s that
+    // starts a quarter before it. The closest neighbours are H6 and H7, L ln (7/6) = 0.12 s apart: the next lower
+    // order then lands on the window's faded end, where it counts for nothing (tried: windows that fit between the
+    // neighbours changed the bias shift's H7 by 0.1 dB). The fundamental and the reference are read through the
+    // same window, so all are smoothed alike.
+    const auto partOrder = nextPowerOfTwoOrder ((size_t) (0.17 * rate));
+    const auto partLength = (size_t) 1 << partOrder;
+    const auto windowed = [&] (const std::vector<float>& ir, double peak)
     {
-        std::vector<float> part (shortLength);
-        const auto start = (size_t) std::lround (peak) - shortLength / 4;
+        std::vector<float> part (partLength);
+        const auto start = (size_t) std::lround (peak) - partLength / 4;
 
-        for (size_t i = 0; i < shortLength; ++i)
+        for (size_t i = 0; i < partLength; ++i)
         {
-            const auto edge = shortLength / 8;
-            const auto fromEnd = std::min (i, shortLength - 1 - i);
+            const auto edge = partLength / 8;
+            const auto fromEnd = std::min (i, partLength - 1 - i);
             const auto w = fromEnd >= edge ? 1.0
                                            : 0.5 - 0.5 * std::cos (juce::MathConstants<double>::pi * (double) fromEnd / (double) edge);
             part[i] = (float) (w * ir[start + i]);
         }
 
-        return complexSpectrum (part, shortOrder);
+        return complexSpectrum (part, partOrder);
     };
 
-    const auto shortBinHz = rate / (double) shortLength;
-    const auto reference = shortPart (irIn, (double) peakIn);
-    const auto fundamental = shortPart (irOut, (double) (peakIn + (size_t) latency));
-    const auto gainAt = [&] (const std::vector<std::complex<double>>& out, double hz)
-    { return bandGain (out, reference, hz, shortBinHz); };
-
+    const auto partBinHz = rate / (double) partLength;
+    const auto reference = windowed (irIn, (double) peakIn);
+    const auto fundamental = windowed (irOut, (double) (peakIn + (size_t) latency));
     Results::HarmonicResponse harmonic;
     harmonic.levelDb = levelDb;
 
-    for (const auto k : { 2, 3 })
+    for (int k = 2; k <= sweepHarmonics; ++k)
     {
-        const auto part = shortPart (irOut, (double) (peakIn + (size_t) latency) - L * std::log ((double) k) * rate);
-        auto& line = k == 2 ? harmonic.h2 : harmonic.h3;
+        const auto part = windowed (irOut, (double) (peakIn + (size_t) latency) - L * std::log ((double) k) * rate);
+        Results::Line line;
 
         for (auto hz = 30.0; hz * k <= f2 * 1.0001; hz *= pointStep)
         {
             line.hz.push_back (hz);
-            line.db.push_back (analysis::toDb (gainAt (part, k * hz)) - analysis::toDb (gainAt (fundamental, hz)));
+            line.db.push_back (analysis::toDb (bandGain (part, reference, k * hz, partBinHz))
+                               - analysis::toDb (bandGain (fundamental, reference, hz, partBinHz)));
         }
+
+        harmonic.orders.push_back (std::move (line));
+    }
+
+    // THD by input frequency: every order that has a point there (it fits below the top), added up as power. All the
+    // lines start at 30 Hz with the same step, so point i is the same frequency in each.
+    for (size_t i = 0; i < harmonic.orders.front().hz.size(); ++i)
+    {
+        double power = 0.0;
+
+        for (const auto& line : harmonic.orders)
+            if (i < line.db.size())
+                power += std::pow (10.0, line.db[i] / 10.0);
+
+        harmonic.thd.hz.push_back (harmonic.orders.front().hz[i]);
+        harmonic.thd.db.push_back (10.0 * std::log10 (std::max (power, 1e-30)));
     }
 
     r.harmonicResponses.push_back (std::move (harmonic));
@@ -634,6 +665,73 @@ void splitEq (Results& r)
     }
 }
 
+void measureNoiseResponse (Player& player, const Settings& s, int latency, double levelDb, Results& r)
+{
+    const auto rate = s.sampleRate;
+    const auto lead = silence (leadSeconds, rate).size();
+    const auto n = (size_t) std::lround (noiseSeconds * rate);
+    const auto amplitude = gainFor (levelDb);
+    juce::Random random (1234);  // the same noise every time
+    std::vector<float> x (lead + n + (size_t) latency, 0.0f);
+
+    for (size_t i = 0; i < n; ++i)
+        x[lead + i] = (float) (amplitude * (2.0 * random.nextDouble() - 1.0));
+
+    const auto y = player.play (x);
+
+    // Welch: pieces of about 0.68 s (like the sweep's window), half overlapping, Hann window, from 0.5 s in (the plugin
+    // has settled by then). Pieces of 0.17 s smeared the window over +-12 Hz: the EQ's steep slope at 100 Hz read
+    // 0.32 dB off.
+    const auto order = nextPowerOfTwoOrder ((size_t) (0.68 * rate));
+    const auto length = (size_t) 1 << order;
+    std::vector<double> sxx (length / 2 + 1), syy (length / 2 + 1);
+    std::vector<std::complex<double>> sxy (length / 2 + 1);
+    std::vector<float> a (length), b (length);
+
+    for (auto start = lead + (size_t) (0.5 * rate); start + length <= lead + n; start += length / 2)
+    {
+        for (size_t i = 0; i < length; ++i)
+        {
+            const auto w = 0.5 - 0.5 * std::cos (twoPi * (double) i / (double) length);
+            a[i] = (float) (w * x[start + i]);
+            b[i] = (float) (w * y[start + i + (size_t) latency]);
+        }
+
+        const auto fa = complexSpectrum (a, order), fb = complexSpectrum (b, order);
+
+        for (size_t k = 0; k < sxx.size(); ++k)
+        {
+            sxx[k] += std::norm (fa[k]);
+            syy[k] += std::norm (fb[k]);
+            sxy[k] += fb[k] * std::conj (fa[k]);
+        }
+    }
+
+    Results::NoiseResponse response;
+    response.levelDb = levelDb;
+    const auto binHz = rate / (double) length;
+
+    for (const auto hz : r.responseHz)
+    {
+        const auto first = std::min ((size_t) std::ceil (hz / std::sqrt (pointStep) / binHz), sxx.size() - 1);
+        const auto last = std::max (first, std::min ((size_t) std::floor (hz * std::sqrt (pointStep) / binHz), sxx.size() - 1));
+        double xx = 0.0, yy = 0.0;
+        std::complex<double> xy;
+
+        for (auto k = first; k <= last; ++k)
+        {
+            xx += sxx[k];
+            yy += syy[k];
+            xy += sxy[k];
+        }
+
+        response.db.push_back (analysis::toDb (std::abs (xy) / std::max (xx, 1e-60)));
+        response.coherence.push_back (std::norm (xy) / std::max (xx * yy, 1e-60));
+    }
+
+    r.noiseResponses.push_back (std::move (response));
+}
+
 // Where `values` (one per level) first crosses `limit`, as an input level between the two levels around it.
 std::optional<double> crossing (const std::vector<double>& levels, const std::vector<double>& values, double limit,
                                 bool goingDown, size_t from)
@@ -663,7 +761,7 @@ LevelSweep measureLevels (Player& player, const Settings& s, double hz)
     LevelSweep sweep;
     sweep.hz = hz;
 
-    for (const auto db : levelSweepDbs())
+    for (const auto db : levelSweepDbs (s))
     {
         const auto x = sine (hz, gainFor (db), 0.4, rate, lead);
         const auto y = player.play (x);
@@ -690,6 +788,34 @@ LevelSweep measureLevels (Player& player, const Settings& s, double hz)
 
         p.thdPercent = 100.0 * std::sqrt (sum) / std::max (out1, 1e-30);
         p.evenOddDb = 10.0 * std::log10 ((even + 1e-30) / (odd + 1e-30));
+
+        // Right, mid and side: their fundamental against the input, and their THD.
+        const auto& right = player.right();
+        std::vector<float> mid (n), side (n);
+
+        for (size_t i = 0; i < n; ++i)
+        {
+            const auto l = y[y.size() - n + i], r = right[right.size() - n + i];
+            mid[i] = 0.5f * (l + r);
+            side[i] = 0.5f * (l - r);
+        }
+
+        const auto channel = [&] (const float* data, double& gainDb, double& thdPercent)
+        {
+            const auto spectrum = analysis::spectrum (data, (int) n, rate);
+            const auto fundamental = analysis::sineAmplitude (spectrum, hz);
+            double power = 0.0;
+
+            for (int k = 2; k <= 9 && k * hz <= topHz; ++k)
+                power += std::pow (analysis::sineAmplitude (spectrum, k * hz), 2.0);
+
+            gainDb = analysis::toDb (fundamental) - analysis::toDb (in1);
+            thdPercent = fundamental > 1e-9 ? 100.0 * std::sqrt (power) / fundamental : 0.0;
+        };
+
+        channel (right.data() + right.size() - n, p.rightGainDb, p.rightThdPercent);
+        channel (mid.data(), p.midGainDb, p.midThdPercent);
+        channel (side.data(), p.sideGainDb, p.sideThdPercent);
         sweep.points.push_back (p);
     }
 
@@ -818,25 +944,28 @@ void measureSteps (Player& player, const Settings& s, int latency, Results& r)
 {
     const auto rate = s.sampleRate;
     const auto lead = silence (leadSeconds, rate).size();
-    const auto x = steppedTone ({ { 0.5, -40.0 }, { 0.5, -10.0 }, { 1.0, -40.0 } }, rate, lead, latency);
+    const auto low = std::max (0.2, s.stepLowSeconds), high = std::max (0.2, s.stepHighSeconds);
+    const auto back = std::max (0.2, s.stepBackSeconds);
+    const auto x = steppedTone ({ { low, s.stepLowDb }, { high, s.stepHighDb }, { back, s.stepLowDb } }, rate, lead, latency);
     const auto y = player.play (x);
 
     auto track = gainTrack (x, y, lead, x.size() - lead - (size_t) latency, latency, rate);
-    const auto quiet = meanOf (track, 0.40, 0.49);
+    const auto up = low, down = low + high, end = low + high + back;
+    const auto quiet = meanOf (track, up - 0.1, up - 0.01);
 
     for (auto& db : track.db)
         db -= quiet;
 
-    r.stepUpInstantDb = atOnce (track, 0.5);
-    r.stepUpSettledDb = meanOf (track, 0.95, 0.99);
-    r.stepDownInstantDb = atOnce (track, 1.0);
-    r.stepDownSettledDb = meanOf (track, 1.95, 1.99);
+    r.stepUpInstantDb = atOnce (track, up);
+    r.stepUpSettledDb = meanOf (track, down - 0.05, down - 0.01);
+    r.stepDownInstantDb = atOnce (track, down);
+    r.stepDownSettledDb = meanOf (track, end - 0.05, end - 0.01);
 
     if (std::abs (r.stepUpSettledDb - r.stepUpInstantDb) >= 0.5)
-        r.attackMs = timeConstantMs (track, 0.5 + settleSeconds, r.stepUpInstantDb, r.stepUpSettledDb);
+        r.attackMs = timeConstantMs (track, up + settleSeconds, r.stepUpInstantDb, r.stepUpSettledDb);
 
     if (std::abs (r.stepDownSettledDb - r.stepDownInstantDb) >= 0.5)
-        r.releaseMs = timeConstantMs (track, 1.0 + settleSeconds, r.stepDownInstantDb, r.stepDownSettledDb);
+        r.releaseMs = timeConstantMs (track, down + settleSeconds, r.stepDownInstantDb, r.stepDownSettledDb);
 
     r.steps = std::move (track);
 }
@@ -1088,6 +1217,49 @@ double notHarmonicsDb (const analysis::Spectrum& out, double hz, double topHz, d
     return 10.0 * std::log10 (std::max (power / out.noiseBandwidthBins, 1e-60) / (fundamental * fundamental));
 }
 
+void measureSmpte (Player& player, const Settings& s, int latency, Results& r)
+{
+    const auto rate = s.sampleRate;
+    const auto lead = silence (leadSeconds, rate).size();
+    const auto n = (size_t) 1 << nextPowerOfTwoOrder ((size_t) (0.68 * rate));
+    const auto low = SignalGenerator::smpteLowHz, high = SignalGenerator::smpteHighHz;
+    r.smpte.clear();
+
+    for (const auto db : intermodLevelsDb)
+    {
+        // From sample 0, with a 5 ms fade-in; 4/5 and 1/5 of the level, so the peak of both is the level.
+        std::vector<float> x (lead + (size_t) std::lround (1.0 * rate) + (size_t) latency, 0.0f);
+        const auto amplitude = gainFor (db), fade = 0.005 * rate;
+
+        for (size_t i = 0; i + lead + (size_t) latency < x.size(); ++i)
+        {
+            const auto ramp = (double) i < fade ? 0.5 - 0.5 * std::cos (juce::MathConstants<double>::pi * (double) i / fade) : 1.0;
+            x[lead + i] = (float) (amplitude * ramp * (0.8 * std::sin (twoPi * low * (double) i / rate)
+                                                       + 0.2 * std::sin (twoPi * high * (double) i / rate)));
+        }
+
+        const auto out = outputSpectrum (x, player.play (x), latency, n, rate);
+        const auto tone = std::max (analysis::sineAmplitude (out, high), 1e-30);
+        double sum = 0.0;
+
+        for (int k = 1; k <= 10; ++k)
+            for (const auto sign : { -1.0, 1.0 })
+                sum += std::pow (analysis::sineAmplitude (out, high + sign * k * low), 2.0);
+
+        Results::Smpte m;
+        m.levelDb = db;
+        m.imdPercent = 100.0 * std::sqrt (sum) / tone;
+
+        for (auto b = (size_t) std::ceil ((high - 600.0) / out.binHz); (double) b * out.binHz <= high + 600.0; ++b)
+        {
+            m.spectrum.hz.push_back ((double) b * out.binHz);
+            m.spectrum.db.push_back (std::max (analysis::toDb (out.amplitude[b]), -200.0));
+        }
+
+        r.smpte.push_back (std::move (m));
+    }
+}
+
 void measureAliasing (Player& player, const Settings& s, int latency, Results& r)
 {
     const auto rate = s.sampleRate;
@@ -1201,7 +1373,7 @@ void measurePerformance (Player& player, const Settings& s, Results& r)
     const auto x = sine (1000.0, gainFor (-20.0), 1.0, s.sampleRate, 0);
     r.performance.clear();
 
-    for (auto size = 32; size <= s.blockSize; size *= 2)
+    for (const auto size : performanceSizes (s.blockSize))
     {
         auto us = player.timeBlocks (x, size);
 
@@ -1236,11 +1408,26 @@ std::vector<double> gateLevels()
     return dbs;
 }
 
-std::vector<double> levelSweepDbs()
+std::vector<int> performanceSizes (int blockSize)
+{
+    std::vector<int> sizes;
+
+    for (auto size = 32; size <= blockSize; size *= 2)
+    {
+        sizes.push_back (size);
+
+        if (size * 3 / 2 <= blockSize)
+            sizes.push_back (size * 3 / 2);
+    }
+
+    return sizes;
+}
+
+std::vector<double> levelSweepDbs (const Settings& settings)
 {
     std::vector<double> dbs;
 
-    for (int db = -60; db <= 6; ++db)
+    for (int db = std::min (settings.sweepFromDb, -40); db <= std::max (settings.sweepToDb, -39); ++db)
         dbs.push_back (db);
 
     return dbs;
@@ -1258,23 +1445,36 @@ Results run (juce::AudioProcessor& plugin, const Settings& settings, const std::
 
     // Seconds of audio in all: the click, the sweeps, the level sweeps, the curve.
     const auto latencySeconds = reported / settings.sampleRate;
-    const auto total = (1.0 + latencySeconds)
+    const auto total = settings.quick ? (1.0 + latencySeconds) + (leadSeconds + sweepSeconds + 1.0 + latencySeconds)
+                     : (1.0 + latencySeconds)
                      + (double) responseLevelsDb.size() * (leadSeconds + sweepSeconds + 1.0 + latencySeconds)
-                     + (double) (levelSweepHz.size() * levelSweepDbs().size()) * (leadSeconds + 0.4)
-                     + (leadSeconds + 2.0 + latencySeconds)                           // steps
+                     + (double) (levelSweepHz.size() * levelSweepDbs (settings).size()) * (leadSeconds + 0.4)
+                     + (leadSeconds + settings.stepLowSeconds + settings.stepHighSeconds + settings.stepBackSeconds
+                        + latencySeconds)                                                // steps
                      + (leadSeconds + 0.5 + latencySeconds) + (leadSeconds + 2.0 + latencySeconds)  // after loud
                      + (double) (gateLevels().size() + gateHalvings) * (leadSeconds + 0.3 + latencySeconds)
                      + (double) intermodLevelsDb.size() * (leadSeconds + 0.4 + latencySeconds)  // intermod
+                     + (double) intermodLevelsDb.size() * (leadSeconds + 1.0 + latencySeconds)  // SMPTE
+                     + (double) noiseLevelsDb.size() * (leadSeconds + noiseSeconds + latencySeconds)  // noise response
                      + (leadSeconds + 1.0 + latencySeconds) + (leadSeconds + 2.5 + latencySeconds)  // aliasing, noise
                      + std::floor (std::min (20000.0, 0.45 * settings.sampleRate) / aliasingSweepStepHz)
                            * (leadSeconds + 0.15 + latencySeconds)                         // aliasing sweep
-                     + std::max (0.0, std::log2 (settings.blockSize / 16.0))                   // CPU, 1 s per size
+                     + (double) performanceSizes (settings.blockSize).size()                   // CPU, 1 s per size
                      + (leadSeconds + 0.5 + latencySeconds);
     Player player (plugin, settings, progress, total);
 
     try
     {
         measureLatency (player, settings, reported, r);
+
+        if (settings.quick)
+        {
+            r.levelResponses.push_back ({ -40.0, measureResponse (player, settings, r.measuredLatency, -40.0, r) });
+            r.responseDb = r.levelResponses.back().db;
+            plugin.reset();
+            return r;
+        }
+
         for (const auto levelDb : responseLevelsDb)
         {
             r.levelResponses.push_back ({ levelDb, measureResponse (player, settings, r.measuredLatency, levelDb, r) });
@@ -1285,6 +1485,9 @@ Results run (juce::AudioProcessor& plugin, const Settings& settings, const std::
 
         splitEq (r);
 
+        for (const auto levelDb : noiseLevelsDb)
+            measureNoiseResponse (player, settings, r.measuredLatency, levelDb, r);
+
         for (const auto hz : levelSweepHz)
             r.levelSweeps.push_back (measureLevels (player, settings, hz));
 
@@ -1292,6 +1495,7 @@ Results run (juce::AudioProcessor& plugin, const Settings& settings, const std::
         measureAfterLoud (player, settings, r.measuredLatency, r);
         measureGate (player, settings, r.measuredLatency, r);
         measureIntermod (player, settings, r.measuredLatency, r);
+        measureSmpte (player, settings, r.measuredLatency, r);
         measureAliasing (player, settings, r.measuredLatency, r);
         measureNoise (player, settings, r.measuredLatency, r);
         measureCurve (player, settings, r.measuredLatency, r);
@@ -1357,6 +1561,10 @@ juce::String Results::summary() const
           << (difference < 0.01 && sideAt1k < -100.0 ? " (mono out: both sides the same)" : juce::String()) << "\n";
     }
 
+    if (settings.quick)
+        return s + "\nQuick measuring (Repeat quickly): only the click and the -40 dBFS sweep (Response, Phase, Stereo). "
+                   "Measure without it for everything else.\n";
+
     s << "\nWhere is the EQ? From -40 to " << dbText (responseLevelsDb.back(), 0) << " dBFS the gain drops by "
       << juce::String (loudCompressionDb, 1) << " dB on average, and the shape changes by " << juce::String (eqChangeDb, 1)
       << " dB (50 Hz to 3 kHz; above that, aliasing can ripple a loud sweep).\n";
@@ -1405,13 +1613,13 @@ juce::String Results::summary() const
     s << "\nHarmonics by input frequency (from the sweeps), dB against the fundamental. A plugin that aliases leaks\n"
          "into these, more toward high frequencies (Test FX's hard clip without oversampling: H2 that is not there\n"
          "reads -57 dB at 1 kHz and -30 dB at 5 kHz), so low values there are not to be trusted:\n"
-      << "  sweep dBFS    H2 at 100 Hz   1 kHz   3 kHz     H3 at 100 Hz   1 kHz   3 kHz\n";
+      << "  sweep dBFS    H2 at 100 Hz   1 kHz   3 kHz     H3 at 100 Hz   1 kHz   3 kHz     THD (H2-H7) at 100 Hz   1 kHz   3 kHz, dB\n";
 
     for (const auto& h : harmonicResponses)
     {
         s << "  " << dbText (h.levelDb, 0).paddedLeft (' ', 6) << "      ";
 
-        for (const auto* line : { &h.h2, &h.h3 })
+        for (const auto* line : { &h.orders[0], &h.orders[1], &h.thd })
         {
             for (const auto hz : { 100.0, 1000.0, 3000.0 })
                 s << juce::String (juce::roundToInt (std::max (valueAt (line->hz, line->db, hz), -199.0))).paddedLeft (' ', hz == 100.0 ? 10 : 8);
@@ -1431,6 +1639,11 @@ juce::String Results::summary() const
           << juce::String (juce::roundToInt (std::max (im.lowDb, -199.0))).paddedLeft (' ', 18)
           << juce::String (juce::roundToInt (std::max (im.highDb, -199.0))).paddedLeft (' ', 18) << "\n";
 
+    s << "\nSMPTE intermodulation: 60 Hz + 7 kHz at 4:1; sidebands 7 kHz +- n x 60 Hz (n = 1 to 10) against 7 kHz:\n";
+
+    for (const auto& m : smpte)
+        s << "  " << dbText (m.levelDb, 0).paddedLeft (' ', 6) << " dBFS   IMD " << juce::String (m.imdPercent, 3) << "%\n";
+
     s << "\nAliasing: 5 kHz at 0 dBFS; everything that is not a harmonic of it: " << dbText (aliasingDb, 1)
       << " dB against the fundamental; the strongest at " << juce::String (juce::roundToInt (aliasingPeakHz)) << " Hz, "
       << dbText (aliasingPeakDb, 1) << " dB (this measure can not go below about -88 dB)\n";
@@ -1445,11 +1658,14 @@ juce::String Results::summary() const
 
     s << "\nMemory (1 kHz). \"At once\" = 5 ms after a change; times are time constants from there to 63% of the rest\n"
          "(changes faster than about 3 ms count as at once).\n"
-      << "  Steps -40 -> -10 -> -40 dBFS, gain against before:\n"
+      << "  Steps " << dbText (settings.stepLowDb, 0) << " -> " << dbText (settings.stepHighDb, 0) << " -> "
+      << dbText (settings.stepLowDb, 0) << " dBFS (" << juce::String (settings.stepLowSeconds, 2) << " / "
+      << juce::String (settings.stepHighSeconds, 2) << " / " << juce::String (settings.stepBackSeconds, 2)
+      << " s), gain against before:\n"
       << "    step up:   " << dbText (stepUpInstantDb, 2) << " dB at once, " << dbText (stepUpSettledDb, 2)
-      << " dB after 0.5 s; attack " << msText (attackMs) << "\n"
+      << " dB at the end; attack " << msText (attackMs) << "\n"
       << "    step down: " << dbText (stepDownInstantDb, 2) << " dB at once, " << dbText (stepDownSettledDb, 2)
-      << " dB after 1 s; release " << msText (releaseMs) << "\n"
+      << " dB at the end; release " << msText (releaseMs) << "\n"
       << "  A soft note (-30 dBFS) right after 1 s at 0 dBFS: gain " << dbText (afterLoudChangeDb, 2)
       << " dB against alone; THD " << juce::String (afterLoudThdPercent, 2) << "% (alone "
       << juce::String (aloneThdPercent, 2) << "%); "

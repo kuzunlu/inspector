@@ -2,6 +2,7 @@
 
 #include <juce_dsp/juce_dsp.h>
 
+#include <algorithm>
 #include <cmath>
 
 namespace analysis
@@ -46,6 +47,65 @@ double sineAmplitude (const Spectrum& s, double hz)
         power += (double) s.amplitude[(size_t) b] * s.amplitude[(size_t) b];
 
     return std::sqrt (power / s.noiseBandwidthBins);
+}
+
+Harmonics harmonics (const Spectrum& s, double hz, double topHz)
+{
+    Harmonics h;
+    h.fundamental = std::max (sineAmplitude (s, hz), 1e-30);
+    double sum = 0.0;
+
+    for (int k = 2; k <= 9 && k * hz <= topHz; ++k)
+    {
+        const auto a = sineAmplitude (s, k * hz) / h.fundamental;
+        h.orders.push_back (k);
+        h.db.push_back (toDb (a));
+        sum += a * a;
+    }
+
+    h.thdPercent = 100.0 * std::sqrt (sum);
+
+    // Everything from 20 Hz to topHz but the fundamental's own bins (as sineAmplitude adds them up).
+    const auto centre = juce::roundToInt (hz / s.binHz);
+    double power = 0.0;
+
+    for (size_t b = 0; b < s.amplitude.size(); ++b)
+    {
+        const auto at = (double) b * s.binHz;
+
+        if (at >= 20.0 && at <= topHz && std::abs ((int) b - centre) > 5)
+            power += (double) s.amplitude[b] * s.amplitude[b];
+    }
+
+    h.thdnPercent = 100.0 * std::sqrt (power / s.noiseBandwidthBins) / h.fundamental;
+
+    // The mirrored harmonics: k x hz above half the rate, folded back in.
+    const auto nyquist = s.binHz * (double) (s.amplitude.size() - 1);
+
+    for (int k = 2; k <= 60; ++k)
+    {
+        auto folded = std::fmod (k * hz, 2.0 * nyquist);
+
+        if (k * hz <= nyquist)
+            continue;
+
+        if (folded > nyquist)
+            folded = 2.0 * nyquist - folded;
+
+        const auto nearestHarmonic = std::max (1.0, std::round (folded / hz)) * hz;
+
+        if (folded < 20.0 || folded > topHz || std::abs (folded - nearestHarmonic) < 6.0 * s.binHz)
+            continue;
+
+        h.mirrored.push_back ({ k, folded, toDb (sineAmplitude (s, folded) / h.fundamental) });
+    }
+
+    std::sort (h.mirrored.begin(), h.mirrored.end(), [] (const auto& x, const auto& y) { return x.db > y.db; });
+
+    if (h.mirrored.size() > 12)
+        h.mirrored.resize (12);
+
+    return h;
 }
 
 double peak (const float* x, int n)

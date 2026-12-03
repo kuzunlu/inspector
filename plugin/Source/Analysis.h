@@ -22,6 +22,28 @@ Spectrum spectrum (const float* x, int n, double sampleRate);
 // noise bandwidth. (The highest bin alone depends on where the sine falls between two bins: up to 0.8 dB off.)
 double sineAmplitude (const Spectrum& s, double hz);
 
+// A sine's harmonics in an output spectrum (all levels in dB against its fundamental). THD: H2 to H9 (those up to
+// topHz). THD+N: everything but the fundamental (its 11 bins) from 20 Hz to topHz, so noise and aliasing too.
+// Mirrored: harmonics above half the sample rate fold back down ("reflect off" it), landing between the harmonics
+// when the plugin aliases; orders up to 60, those at least 6 bins from every harmonic, the loudest 12.
+struct Harmonics
+{
+    double fundamental = 0.0;  // amplitude of the tone itself
+    std::vector<int> orders;   // 2, 3, ... up to 9 and topHz
+    std::vector<double> db;
+    double thdPercent = 0.0, thdnPercent = 0.0;
+
+    struct Mirrored
+    {
+        int order = 0;
+        double hz = 0.0, db = 0.0;
+    };
+
+    std::vector<Mirrored> mirrored;  // loudest first
+};
+
+Harmonics harmonics (const Spectrum& s, double hz, double topHz);
+
 double peak (const float* x, int n);
 double rms (const float* x, int n);
 

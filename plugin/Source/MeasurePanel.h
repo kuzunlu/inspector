@@ -13,6 +13,9 @@ class MeasurePanel final : public juce::Component,
 public:
     explicit MeasurePanel (InspectorProcessor&);
 
+    // Repeat quickly: after a quick measurement finishes (not cancelled, no error), the next one starts.
+    static bool shouldRepeat (bool repeatOn, const measure::Results& last);
+
     void paint (juce::Graphics&) override;
     void resized() override;
     void visibilityChanged() override;
@@ -20,6 +23,8 @@ public:
 private:
     void timerCallback() override;
     void startOrCancel();
+    void startQuick();
+    void showDynamics();
     void saveReport();
     void holdOrClear();
     void updateHoldButton();
@@ -29,6 +34,9 @@ private:
     juce::Label rateLabel { {}, "Sample rate" }, blockLabel { {}, "Block size" }, progressLabel;
     juce::TextButton startButton { "Measure" }, saveButton { "Save report" }, showButton { "Show report" },
         holdButton { "Hold as B" };
+    juce::ToggleButton repeatButton { "Repeat quickly (response only)" };
+    juce::TextButton dynamicsButton { "More settings..." };
+    juce::ToggleButton differenceButton { "Show A - B" };
     double progress = 0.0;
     juce::ProgressBar progressBar { progress };
     ResultsView resultsView;

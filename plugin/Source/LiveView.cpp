@@ -3,7 +3,7 @@
 namespace
 {
 const juce::Colour panelColour (0xff262626), gridColour (0xff3a3a3a), textColour (0xffd0d0d0);
-const juce::Colour inColour (0xff9a9a9a), outColour (0xffff9933);
+const juce::Colour inColour (0xff9a9a9a), outColour (0xffff9933), mirroredColour (0xff4da3ff);
 
 constexpr double quiet = 1e-4;  // -80 dBFS: below this the input counts as silence
 
@@ -26,6 +26,10 @@ LiveView::LiveView (InspectorProcessor& p)
     source.addItem ("Level ramp (-60 dBFS up and down, 3 s each way)", (int) Kind::ramp + 1);
     source.addItem ("Bursts (0.2 s loud, 0.8 s 30 dB softer)", (int) Kind::bursts + 1);
     source.addItem ("DI file (loop)", (int) Kind::file + 1);
+    source.addItem ("SMPTE IMD (60 Hz + 7 kHz, 4:1)", (int) Kind::smpte + 1);
+    source.addItem ("Square (for the scope; aliases itself at about -40 dB)", (int) Kind::square + 1);
+    source.addItem ("Saw (for the scope; aliases itself at about -40 dB)", (int) Kind::saw + 1);
+    source.addItem ("Triangle", (int) Kind::triangle + 1);
     source.setSelectedId ((int) generator.kind.load() + 1, juce::dontSendNotification);
     source.onChange = [this] { sourceChanged(); };
 
@@ -53,12 +57,19 @@ LiveView::LiveView (InspectorProcessor& p)
 
     view.addItem ("Spectrum", 1);
     view.addItem ("Scope", 2);
-    view.setSelectedId (processor.liveScope ? 2 : 1, juce::dontSendNotification);
+    view.addItem ("Harmonics", 3);
+    view.setSelectedId ((int) processor.liveGraph + 1, juce::dontSendNotification);
     view.onChange = [this]
     {
-        processor.liveScope = view.getSelectedId() == 2;
+        processor.liveGraph = (InspectorProcessor::LiveGraph) (view.getSelectedId() - 1);
         repaint();
     };
+
+    delay.setSliderStyle (juce::Slider::LinearBar);
+    delay.setRange (minDelay, maxDelay, 1.0);
+    delay.setValue (processor.liveDelay, juce::dontSendNotification);
+    delay.onValueChange = [this] { processor.liveDelay = (int) delay.getValue(); };
+    nameSlider (delay, "Delay", "samples", 0);
 
     loadFileButton.onClick = [this] { chooseFile(); };
     fileName.setText (generator.getFile().getFileName(), juce::dontSendNotification);
@@ -69,6 +80,7 @@ LiveView::LiveView (InspectorProcessor& p)
 
     source.setVisible (true);
     addAndMakeVisible (view);
+    addAndMakeVisible (delay);
     sourceChanged();
 }
 
@@ -79,7 +91,7 @@ void LiveView::sourceChanged()
     generator.kind = kind;
 
     const auto isFile = kind == Kind::file;
-    frequency.setVisible (kind != Kind::input && ! isFile);
+    frequency.setVisible (kind != Kind::input && ! isFile && kind != Kind::smpte);
     frequency2.setVisible (kind == Kind::twoTones);
     level.setVisible (kind != Kind::input);
     loadFileButton.setVisible (isFile);
@@ -136,6 +148,8 @@ void LiveView::resized()
     auto row = getLocalBounds().removeFromTop (controlsHeight).reduced (6, 4);
     view.setBounds (row.removeFromRight (110));
     row.removeFromRight (6);
+    delay.setBounds (row.removeFromRight (170));
+    row.removeFromRight (6);
     source.setBounds (row.removeFromLeft (220));
 
     for (const auto& [component, width] : { std::pair<juce::Component*, int> { &loadFileButton, 100 }, { &frequency, 170 },
@@ -160,7 +174,7 @@ void LiveView::visibilityChanged()
         stopTimer();
 }
 
-LiveFrame LiveView::analyse (std::vector<float> in, std::vector<float> out, double sampleRate)
+LiveFrame LiveView::analyse (std::vector<float> in, std::vector<float> out, double sampleRate, double toneHz)
 {
     LiveFrame f;
     const auto n = (int) in.size();
@@ -170,6 +184,11 @@ LiveFrame LiveView::analyse (std::vector<float> in, std::vector<float> out, doub
     f.outRms = analysis::rms (out.data(), n);
     f.inSpectrum = analysis::spectrum (in.data(), n, sampleRate);
     f.outSpectrum = analysis::spectrum (out.data(), n, sampleRate);
+    f.toneHz = toneHz;
+
+    if (toneHz > 0.0)
+        f.harmonics = analysis::harmonics (f.outSpectrum, toneHz, std::min (20000.0, 0.45 * sampleRate));
+
     f.in = std::move (in);
     f.out = std::move (out);
     return f;
@@ -182,11 +201,26 @@ void LiveView::timerCallback()
 
 void LiveView::update()
 {
-    if (! processor.liveTap.read (in, out, samples))
+    // The extra delay: read more, then pair each output sample with the input sample `extra` further back.
+    const auto extra = juce::jlimit (minDelay, maxDelay, processor.liveDelay);
+
+    if (! processor.liveTap.read (in, out, samples + std::abs (extra)))
         return;
 
+    if (extra > 0)
+    {
+        in.resize ((size_t) samples);
+        out.erase (out.begin(), out.begin() + extra);
+    }
+    else if (extra < 0)
+    {
+        in.erase (in.begin(), in.begin() - extra);
+        out.resize ((size_t) samples);
+    }
+
     rate = processor.getSampleRate() > 0.0 ? processor.getSampleRate() : 48000.0;
-    frame = analyse (in, out, rate);
+    const auto& generator = processor.generator;
+    frame = analyse (in, out, rate, generator.kind.load() == Kind::sine ? generator.hz.load() : 0.0);
     repaint();
 }
 
@@ -199,8 +233,10 @@ void LiveView::paint (juce::Graphics& g)
 
     paintCurve (g, curve);
 
-    if (processor.liveScope)
+    if (processor.liveGraph == InspectorProcessor::LiveGraph::scope)
         paintScope (g, middleArea());
+    else if (processor.liveGraph == InspectorProcessor::LiveGraph::harmonics)
+        paintHarmonics (g, middleArea());
     else
         paintSpectrum (g, middleArea());
 
@@ -215,6 +251,95 @@ juce::Rectangle<float> LiveView::middleArea() const
     return area;
 }
 
+juce::Rectangle<float> LiveView::harmonicsBox() const
+{
+    auto box = middleArea().reduced (6.0f, 0.0f).withTrimmedTop (22.0f).withTrimmedBottom (16.0f);
+    return box.removeFromLeft (box.getWidth() * 0.55f).withTrimmedLeft (34.0f);
+}
+
+float LiveView::barTop (juce::Rectangle<float> box, double db)
+{
+    return box.getY() + box.getHeight() * (float) (-juce::jlimit (-120.0, 0.0, db) / 120.0);
+}
+
+// The generator's sine through the plugin: H2 to H9 as bars (dB against the fundamental), THD and THD+N, and on the
+// right the mirrored harmonics: those above half the rate that fold back down between the real ones (aliasing).
+void LiveView::paintHarmonics (juce::Graphics& g, juce::Rectangle<float> whole) const
+{
+    g.setColour (panelColour);
+    g.fillRect (whole);
+    g.setColour (textColour);
+    g.setFont (juce::FontOptions (12.0f, juce::Font::bold));
+    const auto title = whole.reduced (6.0f, 3.0f).removeFromTop (16.0f);
+
+    if (frame.toneHz <= 0.0 || frame.inPeak < quiet)
+    {
+        g.drawText ("Harmonics", title, juce::Justification::centredLeft);
+        g.setFont (12.0f);
+        g.drawText (frame.toneHz <= 0.0 ? "Pick Sine as the source to see its harmonics" : "No input", whole,
+                    juce::Justification::centred);
+        return;
+    }
+
+    const auto& h = frame.harmonics;
+    g.drawText ("Harmonics of " + juce::String (juce::roundToInt (frame.toneHz)) + " Hz     THD "
+                    + juce::String (h.thdPercent, 2) + "%   THD+N " + juce::String (h.thdnPercent, 2) + "%",
+                title, juce::Justification::centredLeft);
+
+    const auto box = harmonicsBox();
+    g.setFont (11.0f);
+
+    for (int db = 0; db >= -120; db -= 20)
+    {
+        g.setColour (gridColour);
+        g.drawHorizontalLine ((int) barTop (box, db), box.getX(), box.getRight());
+        g.setColour (textColour.withAlpha (0.6f));
+        g.drawText (juce::String (db), juce::Rectangle<float> (box.getX() - 34.0f, barTop (box, db) - 7.0f, 30.0f, 14.0f),
+                    juce::Justification::right);
+    }
+
+    const auto slot = box.getWidth() / 8.0f;
+
+    for (size_t i = 0; i < h.orders.size(); ++i)
+    {
+        const auto x = box.getX() + slot * (float) (h.orders[i] - 2);
+        const auto top = barTop (box, h.db[i]);
+        g.setColour (h.orders[i] % 2 == 0 ? juce::Colour (0xff4da3ff) : outColour);
+        g.fillRect (juce::Rectangle<float> (x + slot * 0.2f, top, slot * 0.6f, box.getBottom() - top));
+        g.setColour (textColour);
+        g.drawText ("H" + juce::String (h.orders[i]), juce::Rectangle<float> (x, box.getBottom() + 1.0f, slot, 14.0f),
+                    juce::Justification::centred);
+        g.drawText (juce::String (juce::roundToInt (std::max (h.db[i], -199.0))),
+                    juce::Rectangle<float> (x, std::max (box.getY(), top - 14.0f), slot, 13.0f), juce::Justification::centred);
+    }
+
+    // The mirrored ones, loudest first.
+    auto list = whole.reduced (6.0f, 3.0f).withTrimmedTop (22.0f);
+    list.removeFromLeft (box.getRight() - whole.getX() + 6.0f);
+    g.setColour (mirroredColour);
+    g.setFont (juce::FontOptions (12.0f, juce::Font::bold));
+    g.drawText ("Mirrored (aliasing)", list.removeFromTop (16.0f), juce::Justification::centredLeft);
+    g.setFont (11.0f);
+    auto shown = 0;
+
+    for (const auto& m : h.mirrored)
+    {
+        if (m.db < -100.0 || list.getHeight() < 14.0f)
+            break;
+
+        g.drawText ("H" + juce::String (m.order) + " folds to " + juce::String (m.hz / 1000.0, 2) + " kHz: "
+                        + juce::String (m.db, 1) + " dB",
+                    list.removeFromTop (14.0f), juce::Justification::centredLeft);
+        ++shown;
+    }
+
+    if (shown == 0)
+    {
+        g.setColour (textColour.withAlpha (0.7f));
+        g.drawText ("none above -100 dB", list.removeFromTop (14.0f), juce::Justification::centredLeft);
+    }
+}
+
 juce::Rectangle<float> LiveView::scopeBox() const
 {
     return middleArea().reduced (6.0f, 0.0f).withTrimmedTop (22.0f).withTrimmedBottom (16.0f);
@@ -222,8 +347,9 @@ juce::Rectangle<float> LiveView::scopeBox() const
 
 int LiveView::scopeWindow (double sampleRate, Kind kind, double hz)
 {
-    const auto usesTone = kind == Kind::sine || kind == Kind::twoTones || kind == Kind::ramp || kind == Kind::bursts;
-    const auto seconds = usesTone ? juce::jlimit (0.002, 0.04, 3.0 / hz) : 0.02;
+    const auto usesTone = kind == Kind::sine || kind == Kind::twoTones || kind == Kind::ramp || kind == Kind::bursts
+                       || kind == Kind::square || kind == Kind::saw || kind == Kind::triangle;
+    const auto seconds = kind == Kind::smpte ? 0.04 : usesTone ? juce::jlimit (0.002, 0.04, 3.0 / hz) : 0.02;
     return (int) std::lround (seconds * sampleRate);
 }
 
@@ -376,7 +502,11 @@ void LiveView::paintSpectrum (juce::Graphics& g, juce::Rectangle<float> whole) c
 
     g.setColour (textColour);
     g.setFont (juce::FontOptions (12.0f, juce::Font::bold));
-    g.drawText ("Spectrum, dBFS", whole.reduced (6.0f, 3.0f).removeFromTop (16.0f), juce::Justification::centredLeft);
+    g.drawText ("Spectrum, dBFS" + (frame.toneHz > 0.0 && frame.inPeak >= quiet
+                                        ? "     THD " + juce::String (frame.harmonics.thdPercent, 2) + "%   THD+N "
+                                              + juce::String (frame.harmonics.thdnPercent, 2) + "%"
+                                        : juce::String()),
+                whole.reduced (6.0f, 3.0f).removeFromTop (16.0f), juce::Justification::centredLeft);
 
     const auto xFor = [area] (double hz) { return area.getX() + area.getWidth() * (float) (std::log10 (hz / 20.0) / 3.0); };
     const auto yFor = [area] (double db) { return area.getY() + area.getHeight() * (float) (-std::max (db, -120.0) / 120.0); };
@@ -434,6 +564,31 @@ void LiveView::paintSpectrum (juce::Graphics& g, juce::Rectangle<float> whole) c
 
     drawSpectrum (frame.inSpectrum, inColour);
     drawSpectrum (frame.outSpectrum, outColour);
+
+    // The generator's sine: each harmonic's number above its peak, and the mirrored ones (aliasing) in blue.
+    if (frame.toneHz > 0.0 && frame.inPeak >= quiet)
+    {
+        const auto& h = frame.harmonics;
+        const auto base = analysis::toDb (h.fundamental);
+        g.setFont (11.0f);
+
+        const auto mark = [&] (double hz, double db, const juce::String& text, juce::Colour colour)
+        {
+            if (hz < 20.0 || hz > 20000.0 || db < -110.0)
+                return;
+
+            const auto y = yFor (base + db) - 15.0f;
+            g.setColour (colour);
+            g.drawText (text, juce::Rectangle<float> (xFor (hz) - 15.0f, std::max (area.getY(), y), 30.0f, 13.0f),
+                        juce::Justification::centred);
+        };
+
+        for (size_t i = 0; i < h.orders.size(); ++i)
+            mark (h.orders[i] * frame.toneHz, h.db[i], juce::String (h.orders[i]), outColour.brighter (0.4f));
+
+        for (const auto& m : h.mirrored)
+            mark (m.hz, m.db, juce::String (m.order), mirroredColour);
+    }
 
     g.setFont (12.0f);
     const auto legend = whole.reduced (6.0f, 3.0f).removeFromTop (16.0f);

@@ -17,6 +17,21 @@ struct Settings
 {
     double sampleRate = 48000.0;
     int blockSize = 512;
+    // Only the click and the -40 dBFS sweep (response, phase, impulse, stereo), for "Repeat quickly": the graphs follow
+    // the plugin's knobs. Everything else stays empty.
+    bool quick = false;
+
+    // Dynamics (settable, like Plugin Doctor's). Steps: stepLowDb for stepLowSeconds, stepHighDb for stepHighSeconds,
+    // then stepLowDb again for stepBackSeconds (each at least 0.2 s). Level sweeps: every 1 dB from sweepFromDb (at
+    // most -40: the small-signal gain is read there) to sweepToDb.
+    double stepLowDb = -40.0, stepHighDb = -10.0;
+    double stepLowSeconds = 0.5, stepHighSeconds = 0.5, stepBackSeconds = 1.0;
+    int sweepFromDb = -60, sweepToDb = 6;
+
+    // Speed: 0 = as fast as the plugin goes, told it runs offline (setNonRealtime), like a DAW's offline render.
+    // 1 = real time, 2 or 4 = that many times real time: the blocks are paced by the clock, and the plugin is told it
+    // runs in real time (some plugins misbehave fed fast, or sound different offline).
+    double speed = 0.0;
 };
 
 // One sine level of a level sweep.
@@ -28,6 +43,10 @@ struct LevelPoint
     double thdPercent = 0.0;           // H2 to H9 (those below 20 kHz) against the fundamental
     std::vector<double> harmonicsDb;   // H2, H3, ... against the fundamental
     double evenOddDb = 0.0;            // power of the even harmonics against the odd ones (H3, H5...)
+    // Stereo: the same for output channel 2 (right; channel 1 again for a plugin with one output), for mid
+    // (L + R) / 2 and for side (L - R) / 2: the fundamental's gain against the input, and THD (H2 to H9).
+    double rightGainDb = 0.0, midGainDb = 0.0, sideGainDb = -200.0;
+    double rightThdPercent = 0.0, midThdPercent = 0.0, sideThdPercent = 0.0;
 };
 
 struct LevelSweep
@@ -55,6 +74,19 @@ struct Results
     // 1/48 octave points from 20 Hz, each the energy of its own band. The output's linear part only: the harmonics
     // are separated out.
     std::vector<double> responseHz, responseDb;
+
+    // Noise response (Plugin Doctor's "Random"): uniform white noise for noiseSeconds at each of noiseLevelsDb (peak).
+    // Averaged over many windowed pieces (Welch): response = |cross spectrum| / input spectrum, the best straight
+    // line through what comes out (for a filter the same as the sweep; for a clipper less gain); coherence =
+    // |cross|^2 / (input x output spectrum), 0 to 1: how much of the output that straight line explains (1 = linear).
+    // Both on responseHz, each the sum over the point's band.
+    struct NoiseResponse
+    {
+        double levelDb = 0.0;
+        std::vector<double> db, coherence;
+    };
+
+    std::vector<NoiseResponse> noiseResponses;
 
     // From the same sweep, after the latency (the plugin's pure delay taken off): the phase (degrees, -180 to 180)
     // and the group delay (ms: how late each frequency comes out) on responseHz, and the impulse response (the
@@ -93,13 +125,15 @@ struct Results
         std::vector<double> hz, db;
     };
 
-    // Harmonic responses from the same sweeps: H2 and H3 made by each input frequency, against its fundamental, dB.
+    // Harmonic responses from the same sweeps: H2 to H7 made by each input frequency, against its fundamental, dB.
     // (Harmonic k of a log sweep is the sweep itself, L ln k seconds early, so its part of the deconvolution read at
-    // k x f is the harmonic that input frequency f makes.) Input frequencies from 30 Hz up to 20 kHz / k.
+    // k x f is the harmonic that input frequency f makes.) Input frequencies from 30 Hz up to 20 kHz / k. THD: those
+    // that fit below 20 kHz added up (as power), from 30 Hz to 10 kHz, in dB (20 log10 of the ratio).
     struct HarmonicResponse
     {
         double levelDb = 0.0;
-        Line h2, h3;
+        std::vector<Line> orders;  // [0] = H2 ... [5] = H7
+        Line thd;
     };
 
     std::vector<HarmonicResponse> harmonicResponses;  // one per sweep level
@@ -116,6 +150,18 @@ struct Results
     };
 
     std::vector<Intermod> intermod;
+
+    // SMPTE intermodulation: 60 Hz and 7 kHz at 4:1 (the high one 12 dB down), the peak of both at each of
+    // intermodLevelsDb. IMD: the sidebands 7 kHz +- n x 60 Hz (n = 1 to 10) added up as power, against the 7 kHz tone.
+    // A long FFT (0.68 s, bins of 1.5 Hz at 48 kHz): 60 Hz's own harmonics sit only 20 Hz from the sidebands
+    // (116 x 60 = 6960 Hz, next to 6940).
+    struct Smpte
+    {
+        double levelDb = 0.0, imdPercent = 0.0;
+        Line spectrum;  // 7 kHz +- 600 Hz, every bin (dBFS)
+    };
+
+    std::vector<Smpte> smpte;
 
     // Aliasing: a sine at aliasingHz, 0 dBFS. Everything from 20 Hz to 20 kHz that is not one of its harmonics,
     // against the fundamental (in a plugin that is not noisy, this is aliasing: harmonics above half the sample
@@ -150,7 +196,8 @@ struct Results
         std::vector<double> seconds, db;
     };
 
-    // Steps: -40 dBFS for 0.5 s, -10 dBFS for 0.5 s, -40 dBFS for 1 s. Gain against the quiet gain before the step.
+    // Steps (Settings: by default -40 dBFS for 0.5 s, -10 dBFS for 0.5 s, -40 dBFS for 1 s). Gain against the quiet
+    // gain before the step.
     Track steps;
     double stepUpInstantDb = 0.0, stepUpSettledDb = 0.0;      // just after the step up; at the end of the loud part
     double stepDownInstantDb = 0.0, stepDownSettledDb = 0.0;  // just after the step down; at the end
@@ -175,7 +222,8 @@ struct Results
     double loopWidth = 0.0;
     bool isLoop() const                        { return loopWidth > 0.05; }
 
-    // CPU: a 1 kHz tone at -20 dBFS, 1 s at each block size from 32 up to the measuring block size (the plugin is
+    // CPU: a 1 kHz tone at -20 dBFS, 1 s at each block size (performanceSizes: the powers of 2 from 32 and 1.5 times
+    // them, 48, 96, 192 ..., where some plugins are slower) up to the measuring block size (the plugin is
     // prepared for that one; a host may always send fewer samples), each processBlock timed on this PC. The median
     // and the worst time per block (microseconds), and both as a share of the block's own time (100% = no time left).
     struct Performance
@@ -198,7 +246,10 @@ struct Results
 Results run (juce::AudioProcessor& plugin, const Settings& settings, const std::function<bool (double)>& progress);
 
 // The level sweep's input levels and frequencies.
-std::vector<double> levelSweepDbs();
+std::vector<double> levelSweepDbs (const Settings& settings = {});
+
+// The CPU test's block sizes: 32, 48, 64, 96, 128 ... up to the measuring block size.
+std::vector<int> performanceSizes (int blockSize);
 inline const std::vector<double> levelSweepHz { 100.0, 1000.0, 3000.0 };
 
 // The intermodulation tones and levels, and the aliasing tone (at 48, 44.1 and 96 kHz its aliases do not land on
@@ -214,4 +265,7 @@ std::vector<double> gateLevels();
 
 // The response sweep's levels, dBFS peak. -40 is the small-signal one; the last (loudest) one is used for the EQ split.
 inline const std::vector<double> responseLevelsDb { -60.0, -40.0, -20.0, -10.0, 0.0 };
+inline constexpr int sweepHarmonics = 7;  // the harmonic responses go up to H7
+inline const std::vector<double> noiseLevelsDb { -40.0, 0.0 };
+inline constexpr double noiseSeconds = 8.0;
 } // namespace measure

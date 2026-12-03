@@ -100,7 +100,27 @@ bool SignalGenerator::render (float* out, int n) noexcept
 
     const auto level = levelDb.load();
     const auto amplitude = gainFor (level);
-    const auto step = twoPi * hz.load() / rate, step2 = twoPi * hz2.load() / rate;
+    const auto step = twoPi * (k == Kind::smpte ? smpteLowHz : hz.load()) / rate;
+    const auto step2 = twoPi * (k == Kind::smpte ? smpteHighHz : hz2.load()) / rate;
+    const auto dt = step / twoPi;  // one sample, as a share of a period
+
+    // The step that a jump in a wave needs, spread over the sample on each side of it (t: where in the period).
+    const auto polyBlep = [dt] (double t)
+    {
+        if (t < dt)
+        {
+            const auto x = t / dt;
+            return x + x - x * x - 1.0;
+        }
+
+        if (t > 1.0 - dt)
+        {
+            const auto x = (t - 1.0) / dt;
+            return x * x + x + x + 1.0;
+        }
+
+        return 0.0;
+    };
     const auto rampSamples = (int64_t) std::llround (rampSeconds * rate);
     const auto burstSamples = (int64_t) std::llround (burstSeconds * rate);
     const auto burstPeriodSamples = (int64_t) std::llround (burstPeriod * rate);
@@ -114,6 +134,28 @@ bool SignalGenerator::render (float* out, int n) noexcept
         {
             case Kind::twoTones:
                 x = 0.5 * (x + std::sin (phase2));
+                break;
+
+            case Kind::smpte:
+                x = 0.8 * x + 0.2 * std::sin (phase2);
+                break;
+
+            case Kind::square:
+            {
+                const auto t = phase / twoPi;
+                x = (t < 0.5 ? 1.0 : -1.0) + polyBlep (t) - polyBlep (std::fmod (t + 0.5, 1.0));
+                break;
+            }
+
+            case Kind::saw:
+            {
+                const auto t = std::fmod (phase / twoPi + 0.5, 1.0);  // through 0 going up at the start, like the sine
+                x = 2.0 * t - 1.0 - polyBlep (t);
+                break;
+            }
+
+            case Kind::triangle:
+                x = 1.0 - 4.0 * std::abs (std::fmod (phase / twoPi + 0.25, 1.0) - 0.5);
                 break;
 
             case Kind::ramp:

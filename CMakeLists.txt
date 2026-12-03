@@ -49,6 +49,7 @@ juce_add_plugin(Inspector
 target_sources(Inspector
     PRIVATE
         plugin/Source/Analysis.cpp
+        plugin/Source/Chain.cpp
         plugin/Source/CustomAmp.cpp
         plugin/Source/LiveView.cpp
         plugin/Source/Measure.cpp
@@ -120,6 +121,7 @@ juce_add_console_app(AnalyzerTest
 target_sources(AnalyzerTest
     PRIVATE
         plugin/Source/Analysis.cpp
+        plugin/Source/Chain.cpp
         plugin/Source/CustomAmp.cpp
         plugin/Source/LiveView.cpp
         plugin/Source/Measure.cpp
@@ -140,6 +142,7 @@ target_compile_definitions(AnalyzerTest
         JUCE_PLUGINHOST_VST3=1
         "JucePlugin_Name=\"Inspector\""
         "JucePlugin_Manufacturer=\"Kursat\""
+        JUCE_MODAL_LOOPS_PERMITTED=1
         "INSPECTOR_VERSION=\"${INSPECTOR_VERSION_TEXT}\"")
 
 target_link_libraries(AnalyzerTest
