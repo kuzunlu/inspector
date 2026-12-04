@@ -83,6 +83,17 @@ MeasurePanel::MeasurePanel (InspectorProcessor& p)
     showButton.onClick = [this] { lastReport.revealToUser(); };
     holdButton.onClick = [this] { holdOrClear(); };
     dynamicsButton.onClick = [this] { showDynamics(); };
+    rateBox.setTooltip ("The sample rate the plugins run at while measuring");
+    blockBox.setTooltip ("The block size the plugins get while measuring");
+    dynamicsButton.setTooltip ("The speed (offline or real time), the step test's levels and times, and the level sweeps' range");
+    startButton.setTooltip ("Start measuring, or cancel. Live audio is silent while it runs.");
+    repeatButton.setTooltip ("Measure only the response, again and again: the graphs follow the plugin's knobs as you turn them");
+    holdButton.setTooltip ("Hold as B: keep these results to compare with the next measuring (B is drawn dimmer and dashed). "
+                           "Clear B: forget them.");
+    differenceButton.setTooltip ("Draw A minus B instead of both");
+    saveButton.setTooltip ("Save the graphs (PNG), the numbers (report.txt) and the data (CSV) in a new folder in "
+                           "Documents\\Inspector reports");
+    showButton.setTooltip ("Open the folder of the last saved report");
     differenceButton.onClick = [this] { resultsView.setDifference (differenceButton.getToggleState()); };
     repeatButton.onClick = [this]
     {

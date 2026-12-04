@@ -88,6 +88,9 @@ public:
     // Live mode: extra samples between input and output on top of the reported latency (some plugins report a wrong
     // latency, or none: the curve then shows a loop that is not there).
     int liveDelay = 0;
+    // Inspector's window: its size (0: not set yet) and the page size chosen in its Size box (0 small, 1 medium,
+    // 2 large). Saved with the project.
+    int windowWidth = 0, windowHeight = 0, pageSize = 0;
 
     // Bypass (live audio only, for listening with and without): the audio goes around the plugin, and the live view
     // pairs input and output with no latency. Measure still measures the plugin.

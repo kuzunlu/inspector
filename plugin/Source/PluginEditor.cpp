@@ -1,11 +1,15 @@
 #include "PluginEditor.h"
 
+#include "NativeClip.h"
 #include "Report.h"
 
 namespace
 {
 // "On" must be easy to see: the playing chain green, the shown plugin and the chosen comparing orange.
 const juce::Colour playingColour (0xff2e7d32), chosenColour (0xffb36b00);
+
+// The Size box's page sizes: small, medium, large (the page is never smaller than the view).
+const juce::Rectangle<int> pageSizes[] { { 1200, 750 }, { 1600, 1000 }, { 2400, 1500 } };
 } // namespace
 
 //==============================================================================
@@ -15,12 +19,13 @@ ChainStrip::ChainStrip (InspectorProcessor& p)
     for (int c = 0; c < 2; ++c)
     {
         plays[(size_t) c] = std::make_unique<juce::TextButton> (juce::String::fromUTF8 ("\xe2\x96\xb6 ") + juce::String (c + 1));
-        plays[(size_t) c]->setTooltip ("Live audio goes through this chain");
+        plays[(size_t) c]->setTooltip ("Play this chain: live audio goes through it (green = playing)");
         plays[(size_t) c]->onClick = [this, c] { processor.setPlaying (c); };
         plays[(size_t) c]->setColour (juce::TextButton::buttonOnColourId, playingColour);
         addAndMakeVisible (*plays[(size_t) c]);
 
         adds[(size_t) c] = std::make_unique<juce::TextButton> ("+ Add");
+        adds[(size_t) c]->setTooltip ("Add a plugin at the end of this chain (up to 6)");
         adds[(size_t) c]->onClick = [this, c] { if (onAdd != nullptr) onAdd (c, *adds[(size_t) c]); };
         addAndMakeVisible (*adds[(size_t) c]);
     }
@@ -31,6 +36,8 @@ ChainStrip::ChainStrip (InspectorProcessor& p)
     differenceButton->onClick = [this] { processor.compare = InspectorProcessor::Compare::difference; refresh(); };
     bothButton->setColour (juce::TextButton::buttonOnColourId, chosenColour);
     differenceButton->setColour (juce::TextButton::buttonOnColourId, chosenColour);
+    bothButton->setTooltip ("Measure both chains: chain 2's results are drawn as B (dimmer, dashed)");
+    differenceButton->setTooltip ("Measure the difference: the same input through both chains, chain 1 minus chain 2 (a null test)");
     addChildComponent (*bothButton);
     addChildComponent (*differenceButton);
     refresh();
@@ -75,12 +82,12 @@ void ChainStrip::refresh()
             SlotButtons b;
             b.name = std::make_unique<juce::TextButton> (chain.slot (i).plugin->getName());
             b.name->setToggleState (processor.shownChain == c && processor.shownIndex == i, juce::dontSendNotification);
-            b.name->setTooltip ("Show its window");
+            b.name->setTooltip ("Show this plugin's own window (orange = shown)");
             b.name->setColour (juce::TextButton::buttonOnColourId, chosenColour);
             b.name->onClick = [this, later, c, i] { later ([this, c, i] { if (onShow != nullptr) onShow (c, i); }); };
 
             b.bypass = std::make_unique<juce::TextButton> ("M");
-            b.bypass->setTooltip ("Bypass (mute) this plugin");
+            b.bypass->setTooltip ("Bypass this plugin: the audio goes around it (red = bypassed)");
             b.bypass->setToggleState (chain.slot (i).bypassed, juce::dontSendNotification);
             b.bypass->setColour (juce::TextButton::buttonOnColourId, juce::Colour (0xffb04040));
             b.bypass->onClick = [this, later, c, i]
@@ -173,18 +180,60 @@ InspectorEditor::InspectorEditor (InspectorProcessor& p)
     };
     strip.onShow = [this] (int chain, int index) { showPlugin (chain, index); };
     strip.onAdd = [this] (int chain, juce::Component& button) { showLoadMenu (chain, button); };
+    sizeBox.addItemList ({ "Small", "Medium", "Large" }, 1);
+    sizeBox.setTextWhenNothingSelected ("Size");
+    sizeBox.setTooltip ("The page size. Medium and Large can be bigger than the window: scroll to see all of it. "
+                        "Drag the window's edge or corner to change the window itself.");
+    bypassButton.setTooltip ("Listen without the plugins: live audio goes around them. Measure still measures them.");
+    liveButton.setTooltip ("Live: see what the plugins do while you play, or with a test signal");
+    measureButton.setTooltip ("Measure: play test signals through the plugins (offline) and get graphs and numbers");
+    snapshotButton.setTooltip ("Save a picture (PNG) of the open panel in Documents\\Inspector reports\\Snapshots");
+    sizeBox.onChange = [this] { if (sizeBox.getSelectedItemIndex() >= 0) chooseSize (sizeBox.getSelectedItemIndex()); };
+    page.onPaint = [this] (juce::Graphics& g) { paintPage (g); };
+    view.onScroll = [this] { clipPlugin(); };
+    view.setViewedComponent (&page, false);
 
     addAndMakeVisible (bypassButton);
     addAndMakeVisible (liveButton);
     addAndMakeVisible (measureButton);
+    addAndMakeVisible (sizeBox);
     addAndMakeVisible (snapshotButton);
     addAndMakeVisible (status);
-    addAndMakeVisible (strip);
-    addChildComponent (liveView);
-    addChildComponent (measurePanel);
+    addAndMakeVisible (view);
+    page.addAndMakeVisible (strip);
+    page.addChildComponent (liveView);
+    page.addChildComponent (measurePanel);
 
     pluginChanged();
     showPanel (processor.panel);
+
+    // Last, so the corner to drag lies on top. The size it had, or 1400 x 900, made to fit this screen. Read first:
+    // setResizeLimits already makes the window the smallest size, and resized() keeps that.
+    const auto wasSet = processor.windowWidth > 0 && processor.windowHeight > 0;
+    const auto size = fitted (wasSet ? juce::Rectangle<int> (processor.windowWidth, processor.windowHeight)
+                                     : juce::Rectangle<int> (1400, 900));
+    setResizeLimits (minimumWindowWidth, minimumWindowHeight, 10000, 10000);
+    setResizable (true, true);
+    setSize (size.getWidth(), size.getHeight());
+}
+
+void InspectorEditor::chooseSize (int size)
+{
+    processor.pageSize = juce::jlimit (0, 2, size);
+    sizeBox.setSelectedItemIndex (processor.pageSize, juce::dontSendNotification);
+    layoutPage();
+}
+
+juce::Rectangle<int> InspectorEditor::fitted (juce::Rectangle<int> size) const
+{
+    // The screen the window is on (or the main one), less room for a title bar and the window's edges.
+    const auto& displays = juce::Desktop::getInstance().getDisplays();
+    const auto* display = isShowing() ? displays.getDisplayForRect (getScreenBounds()) : displays.getPrimaryDisplay();
+
+    if (display != nullptr)
+        size = size.getIntersection (display->userBounds.toNearestInt().withZeroOrigin().withTrimmedRight (20).withTrimmedBottom (70));
+
+    return { std::max (minimumWindowWidth, size.getWidth()), std::max (minimumWindowHeight, size.getHeight()) };
 }
 
 void InspectorEditor::showPanel (Panel panel)
@@ -194,7 +243,7 @@ void InspectorEditor::showPanel (Panel panel)
     measureButton.setToggleState (panel == Panel::measure, juce::dontSendNotification);
     liveView.setVisible (panel == Panel::live);
     measurePanel.setVisible (panel == Panel::measure);
-    updateSize();
+    layoutPage();
 }
 
 int InspectorEditor::panelHeight() const
@@ -219,11 +268,15 @@ void InspectorEditor::paint (juce::Graphics& g)
     g.fillAll (juce::Colour (0xff1e1e1e));
     g.setColour (juce::Colour (0xff2d2d2d));
     g.fillRect (0, 0, getWidth(), barHeight);
+}
+
+void InspectorEditor::paintPage (juce::Graphics& g)
+{
+    g.fillAll (juce::Colour (0xff1e1e1e));
 
     if (pluginEditor == nullptr)
     {
-        auto area = getLocalBounds().withTrimmedTop (topHeight());
-        area.removeFromBottom (panelHeight());
+        const juce::Rectangle<int> area (0, strip.getBottom(), page.getWidth(), liveView.getY() - strip.getBottom());
 
         g.setColour (juce::Colours::white);
         g.setFont (20.0f);
@@ -242,14 +295,58 @@ void InspectorEditor::resized()
     bar.removeFromLeft (4);
     snapshotButton.setBounds (bar.removeFromRight (90));
     bar.removeFromRight (4);
+    sizeBox.setBounds (bar.removeFromRight (90));
+    bar.removeFromRight (4);
     bar.removeFromLeft (4);
     status.setBounds (bar);
-    strip.setBounds (0, barHeight, getWidth(), 2 * ChainStrip::rowHeight);
-    liveView.setBounds (getLocalBounds().removeFromBottom (liveHeight));
-    measurePanel.setBounds (getLocalBounds().removeFromBottom (measureHeight));
+    view.setBounds (getLocalBounds().withTrimmedTop (barHeight));
+
+    // Kept for the next time the window opens.
+    processor.windowWidth = getWidth();
+    processor.windowHeight = getHeight();
+    chooseSize (processor.pageSize);
+}
+
+void InspectorEditor::layoutPage()
+{
+    const auto stripHeight = 2 * ChainStrip::rowHeight;
+    const auto pluginHeight = pluginEditor != nullptr ? pluginEditor->getHeight() : 200;
+    const auto& chosen = pageSizes[processor.pageSize];
+    const auto wide = std::max ({ minimumWidth, pluginEditor != nullptr ? pluginEditor->getWidth() : 0, chosen.getWidth() });
+    const auto high = std::max (stripHeight + pluginHeight + panelHeight(), chosen.getHeight());
+
+    // The page fills the view, and scrolls where it needs more room than the view has (a scroll bar takes room too).
+    const auto bar = view.getScrollBarThickness();
+    auto across = false, down = false;
+
+    for (int i = 0; i < 2; ++i)
+    {
+        down = high > view.getHeight() - (across ? bar : 0);
+        across = wide > view.getWidth() - (down ? bar : 0);
+    }
+
+    page.setSize (std::max (wide, view.getWidth() - (down ? bar : 0)), std::max (high, view.getHeight() - (across ? bar : 0)));
+    strip.setBounds (0, 0, page.getWidth(), stripHeight);
 
     if (pluginEditor != nullptr)
-        pluginEditor->setTopLeftPosition (0, topHeight());
+        pluginEditor->setTopLeftPosition (0, stripHeight);
+
+    // The open panel gets all the room under the plugin.
+    liveView.setBounds (page.getLocalBounds().withTrimmedTop (stripHeight + pluginHeight));
+    measurePanel.setBounds (liveView.getBounds());
+    page.repaint();
+    clipPlugin();
+}
+
+void InspectorEditor::clipPlugin()
+{
+    if (pluginEditor != nullptr)
+        clipNativeWindows (*pluginEditor, view);
+}
+
+void InspectorEditor::parentHierarchyChanged()
+{
+    clipPlugin();  // the plugin's native window can only be cut once the window is on the screen
 }
 
 void InspectorEditor::pluginChanging()
@@ -280,12 +377,12 @@ void InspectorEditor::pluginChanged()
         if (pluginEditor == nullptr)
             pluginEditor = std::make_unique<juce::GenericAudioProcessorEditor> (*plugin);
 
-        addAndMakeVisible (*pluginEditor);
+        page.addAndMakeVisible (*pluginEditor);
         pluginEditor->addComponentListener (this);
     }
 
     chainsChanged();
-    updateSize();
+    layoutPage();
 }
 
 void InspectorEditor::chainsChanged()
@@ -334,7 +431,7 @@ juce::File InspectorEditor::saveSnapshot (const juce::File& folder)
 void InspectorEditor::componentMovedOrResized (juce::Component&, bool, bool wasResized)
 {
     if (wasResized)
-        updateSize();
+        layoutPage();
 }
 
 void InspectorEditor::showLoadMenu (int chain, juce::Component& button)
@@ -393,14 +490,4 @@ void InspectorEditor::load (int chain, const juce::File& file)
         status.setText (error, juce::dontSendNotification);
     else
         showPlugin (chain, processor.getChain (chain).size() - 1);  // the new one's window
-}
-
-void InspectorEditor::updateSize()
-{
-    if (pluginEditor != nullptr)
-        setSize (std::max (minimumWidth, pluginEditor->getWidth()), topHeight() + pluginEditor->getHeight() + panelHeight());
-    else
-        setSize (minimumWidth, topHeight() + 200 + panelHeight());
-
-    resized();
 }

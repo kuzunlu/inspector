@@ -39,7 +39,7 @@ the project.
 ## Layout
 
 - `plugin/Source/`: Inspector (one target, VST3 + Standalone). Company "Kursat", manufacturer code "Kurs",
-  plugin code "Insp" (never change it). `PluginProcessor` (hosting two chains, state), `Chain` (PluginChain: up to 6 plugins in series; ChainProcessor: a chain, or chain 1 - chain 2, as one AudioProcessor for Measure), `PluginEditor` (window and its chain rows), `LiveTap`
+  plugin code "Insp" (never change it). `PluginProcessor` (hosting two chains, state), `Chain` (PluginChain: up to 6 plugins in series; ChainProcessor: a chain, or chain 1 - chain 2, as one AudioProcessor for Measure), `PluginEditor` (window, its Size box and scrolling page, its chain rows), `NativeClip` (cuts a hosted plugin's native window to the scrolling view; Windows only), `LiveTap`
   (ring buffer: audio thread writes input before and output after the plugin, channel 1 only, lined up by the
   plugin's latency), `LiveView` (curve, spectra or scope, levels), `Analysis` (spectrum, sine level, peak, RMS; no GUI),
   `Measure` (the offline measurements; no GUI), `Model` (the fit after measuring: EQ before -> clipping curve -> EQ
@@ -348,8 +348,31 @@ projects. It may be used as a manual "real world" test, never in check.bat (the 
 
 ## Drawing: what was learned
 
-- The window is at least 1200 px wide (or as wide as the hosted plugin's own window): with 15 results tabs, at 980 px
-  JUCE squeezed their names ("Respons", "Number").
+- The page under the top bar is at least 1200 px wide (or as wide as the hosted plugin's own window): with 15 results
+  tabs, at 980 px JUCE squeezed their names ("Respons", "Number").
+- **Window size (the user, 2026-12-04: a big plugin made the window bigger than the screen, and it could not be
+  made smaller again).** The window is resizable (600 x 300 and up, a corner to drag), opens at its last size or
+  1400 x 900, cut to the screen less 20 x 70. Only the user changes it: a plugin's window or the Measure panel never
+  make it grow; under the fixed top bar a Viewport scrolls the page (chain rows, plugin window, panel), and the open
+  panel gets all the room below the plugin. The Size box sets the PAGE, not the window (the user, 2026-12-04: "I want
+  to see things bigger", and a window bigger than the screen can not be scrolled: its scroll bars are off screen):
+  Small 1200 x 750 (a new window; in most windows it just fills the view), Medium 1600 x 1000, Large 2400 x 1500,
+  never smaller than the view. Window size and page size are kept in the processor and the project.
+- **Tooltips need a juce::TooltipWindow** (the editor has one): without it setTooltip shows nothing, which is how the
+  first four tooltips went unseen until 2026-12-04. Every button, box, slider and results tab has one (checked).
+- **The manual is README.md** (the user, 2026-12-04: "it is really difficult to understand how to use it"), with
+  pictures of Test FX in docs/images (made with --pictures). Change it together with the UI. The release notes
+  link to it.
+- Plot takes the mouse wheel only over its axes; inside the graph it passes the wheel on, so the page scrolls.
+- **juce::Viewport::isVerticalScrollBarShown() only says a scroll bar is ALLOWED** (always true by default), not that
+  it shows: checks use getVerticalScrollBar().isVisible().
+- **juce's setResizeLimits resizes the editor at once** (setBoundsConstrained: 0 x 0 becomes the smallest size) and so
+  calls resized(): read anything resized() overwrites before calling it.
+- **A hosted plugin's window is a native child window: it draws over everything JUCE paints there** (scroll bars, the
+  top bar) and JUCE does not cut it at a Viewport's edge. `NativeClip` cuts it (SetWindowRgn) to the part in the
+  view, after every layout and scroll and once the window is on the screen. The mouse wheel over the plugin goes to
+  the plugin. A hosted plugin only makes its native window when shown, so the check shows Inspector's window for a
+  moment at -10000, -10000.
 
 - **juce::Path::isEmpty() is true for a path that only has its start point.** "if (path.isEmpty()) start else
   lineTo" starts a new path at every point and draws nothing. Use a `started` flag. (This hid the live spectrum

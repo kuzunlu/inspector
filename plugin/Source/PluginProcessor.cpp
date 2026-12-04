@@ -131,6 +131,9 @@ void InspectorProcessor::getStateInformation (juce::MemoryBlock& destData)
     juce::XmlElement xml ("Inspector");
     xml.setAttribute ("playing", playing.load());
     xml.setAttribute ("compare", compare == Compare::difference ? "difference" : "both");
+    xml.setAttribute ("windowWidth", windowWidth);
+    xml.setAttribute ("windowHeight", windowHeight);
+    xml.setAttribute ("pageSize", pageSize);
 
     for (int c = 0; c < 2; ++c)
     {
@@ -200,6 +203,9 @@ void InspectorProcessor::setStateInformation (const void* data, int sizeInBytes)
 
     compare = xml->getStringAttribute ("compare") == "difference" ? Compare::difference : Compare::both;
     setPlaying (juce::jlimit (0, 1, xml->getIntAttribute ("playing")));
+    windowWidth = xml->getIntAttribute ("windowWidth", windowWidth);  // used the next time the window opens
+    windowHeight = xml->getIntAttribute ("windowHeight", windowHeight);
+    pageSize = juce::jlimit (0, 2, xml->getIntAttribute ("pageSize", pageSize));
     loadError = errors.joinIntoString ("; ");
 
     if (auto* editor = dynamic_cast<InspectorEditor*> (getActiveEditor()))

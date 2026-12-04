@@ -1215,6 +1215,30 @@ ResultsView::ResultsView()
     tabs.addTab ("Model", tabColour, &modelTab, false);
     tabs.addTab ("Numbers", tabColour, &numbers, false);
     tabs.setCurrentTabIndex (numbersTab);
+
+    // What each tab shows, in a line (its tab's tooltip).
+    const juce::StringArray tabTips {
+        "How loud each frequency comes out with a quiet signal: the plugin's EQ",
+        "Phase, group delay (how late each frequency comes out) and the impulse response",
+        "The left and right outputs, and mid and side",
+        "How much time the plugin needs on this PC, for each block size",
+        "The response at each level from quiet to loud: how the EQ changes when you play harder",
+        "A guess at the EQ before the clipping and the EQ after it",
+        "The gain at 100 Hz, 1 kHz and 3 kHz for each input level: where it starts to compress",
+        "The distortion (THD) for each input level",
+        "Each harmonic (H2, H3, ...) at one frequency and level",
+        "H2 to H7 and THD by input frequency",
+        "Spectra: two tones, a 5 kHz tone, silence (noise), the aliasing sweep and SMPTE IMD",
+        "Input against output (50 Hz, 0 dBFS): a straight line is clean, a bend is clipping, a loop is memory",
+        "Memory: steps (attack and release), a soft note after a loud one, and the gate",
+        "A simple model (EQ, clipping curve, EQ) fitted to the measurements, and how close it comes",
+        "Every number as text"
+    };
+    jassert (tabTips.size() == tabs.getNumTabs());
+
+    for (int i = 0; i < tabs.getNumTabs() && i < tabTips.size(); ++i)
+        if (auto* button = tabs.getTabbedButtonBar().getTabButton (i))
+            button->setTooltip (tabTips[i]);
     addAndMakeVisible (tabs);
 }
 

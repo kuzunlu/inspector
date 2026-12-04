@@ -86,6 +86,8 @@ $notes = @(
     ""
     "In the app: **+ Add** a plugin to chain 1 (and chain 2 to compare), set its knobs, then **Live** (play, or pick a test signal) or **Measure** (offline: live audio is silent while it runs). **Save report** writes the graphs and the numbers to ``Documents\Inspector reports``. Needs 64-bit Windows."
     ""
+    "**How to use it:** the manual is on the project page: https://github.com/kuzunlu/inspector#readme. In the app, rest the mouse on any button, box or tab for a short tip. Drag the window's edge to resize it; the **Size** box makes the page bigger (it scrolls)."
+    ""
     "For your own learning: please do not publish measured models of paid plugins."
 ) -join "`n"
 

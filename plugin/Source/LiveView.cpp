@@ -72,6 +72,14 @@ LiveView::LiveView (InspectorProcessor& p)
     nameSlider (delay, "Delay", "samples", 0);
 
     loadFileButton.onClick = [this] { chooseFile(); };
+    source.setTooltip ("What goes into the plugins: your input (guitar), or a test signal that replaces it");
+    frequency.setTooltip ("The test tone's frequency");
+    frequency2.setTooltip ("The second tone's frequency");
+    level.setTooltip ("The test signal's level: its peak in dBFS (0 dBFS is the loudest a digital signal can be)");
+    loadFileButton.setTooltip ("Choose a DI recording (WAV, AIFF or FLAC) to play in a loop");
+    delay.setTooltip ("Moves the output against the input in the curve and the scope. Use it when a plugin reports a "
+                      "wrong latency: the curve then shows a loop that is not really there.");
+    view.setTooltip ("The middle graph: Spectrum (frequencies), Scope (the waveforms), or Harmonics (needs the Sine source)");
     fileName.setText (generator.getFile().getFileName(), juce::dontSendNotification);
 
     for (auto* c : std::initializer_list<juce::Component*> { &source, &frequency, &frequency2, &level, &loadFileButton,

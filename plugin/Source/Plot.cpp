@@ -354,6 +354,10 @@ void Plot::mouseUp (const juce::MouseEvent& e)
 
 void Plot::mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& details)
 {
+    // The wheel only moves or zooms over an axis; elsewhere it goes on to the page, which scrolls.
+    if (e.position.x >= plotArea().getX() && e.position.y <= plotArea().getBottom())
+        return juce::Component::mouseWheelMove (e, details);
+
     wheel (e.position, details.deltaY, e.mods.isCtrlDown());
     repaint();
 }

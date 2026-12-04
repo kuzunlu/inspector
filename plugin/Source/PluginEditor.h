@@ -43,8 +43,11 @@ private:
     std::unique_ptr<juce::TextButton> bothButton, differenceButton;
 };
 
-// Inspector's window: a bar (bypass, panels, snapshot), the two chain rows, the shown plugin's own window below them,
-// and the live view or the Measure panel below that.
+// Inspector's window: a bar (bypass, panels, size, snapshot), and under it a page that scrolls when the window is
+// smaller than it: the two chain rows, the shown plugin's own window below them, and the live view or the Measure
+// panel below that. The window is dragged to any size (it opens fitted to the screen, and only the user changes
+// it: a plugin's big window scrolls instead of making it grow). The Size box sets the page: Small, Medium or Large,
+// which can be bigger than the screen, to see the graphs bigger; the page always fills the window at least.
 class InspectorEditor final : public juce::AudioProcessorEditor,
                               private juce::ComponentListener
 {
@@ -71,22 +74,49 @@ public:
     juce::AudioProcessorEditor* getPluginEditor() const  { return pluginEditor.get(); }
     ChainStrip& getChainStrip()                           { return strip; }
 
+    // The Size box: the page 0 small, 1 medium, 2 large.
+    void chooseSize (int size);
+    juce::Viewport& getView()                             { return view; }
+    juce::ComboBox& getSizeBox()                          { return sizeBox; }
+    static constexpr int minimumWindowWidth = 600, minimumWindowHeight = 300;
+
 private:
     using Panel = InspectorProcessor::Panel;
+
+    // What scrolls under the bar.
+    struct Page final : public juce::Component
+    {
+        std::function<void (juce::Graphics&)> onPaint;
+        void paint (juce::Graphics& g) override  { onPaint (g); }
+    };
+
+    struct PageView final : public juce::Viewport
+    {
+        std::function<void()> onScroll;
+        void visibleAreaChanged (const juce::Rectangle<int>&) override  { if (onScroll != nullptr) onScroll(); }
+    };
+
+    void parentHierarchyChanged() override;
 
     void componentMovedOrResized (juce::Component&, bool wasMoved, bool wasResized) override;
     void showPanel (Panel panel);
     int panelHeight() const;
-    int topHeight() const  { return barHeight + 2 * ChainStrip::rowHeight; }
+    juce::Rectangle<int> fitted (juce::Rectangle<int> size) const;
+    void layoutPage();
+    void paintPage (juce::Graphics&);
+    void clipPlugin();
     void showLoadMenu (int chain, juce::Component& button);
     void browse (int chain);
     void load (int chain, const juce::File& file);
-    void updateSize();
 
     InspectorProcessor& processor;
+    juce::TooltipWindow tooltips { this, 700 };  // without one, JUCE shows no tooltips
     juce::TextButton bypassButton { "Bypass" }, liveButton { "Live" }, measureButton { "Measure" },
         snapshotButton { "Snapshot" };
     juce::Label status;
+    juce::ComboBox sizeBox;
+    PageView view;
+    Page page;
     ChainStrip strip { processor };
     std::unique_ptr<juce::AudioProcessorEditor> pluginEditor;
     std::unique_ptr<juce::FileChooser> chooser;
@@ -94,7 +124,8 @@ private:
     LiveView liveView { processor };
     MeasurePanel measurePanel { processor };
 
-    // 1200: wide enough for every results tab's name, and for six plugins in a chain row.
+    // The page's smallest size: 1200 wide (every results tab's name, six plugins in a chain row), and the panels'
+    // heights (more room makes them bigger).
     static constexpr int barHeight = 36, liveHeight = 276, measureHeight = 420, minimumWidth = 1200;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (InspectorEditor)

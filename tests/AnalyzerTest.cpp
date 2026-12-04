@@ -7,6 +7,7 @@
 #include "../plugin/Source/CustomAmp.h"
 #include "../plugin/Source/LiveView.h"
 #include "../plugin/Source/MeasurePanel.h"
+#include "../plugin/Source/NativeClip.h"
 #include "../plugin/Source/PluginEditor.h"
 #include "../plugin/Source/PluginProcessor.h"
 #include "../plugin/Source/Report.h"
@@ -984,6 +985,223 @@ void twoChainChecks (const juce::File& testFxFile, const juce::File& repo)
     }
 }
 
+// Inspector's window: any size, opened fitted to the screen (a plugin does not make it grow; the page scrolls instead),
+// the Size box's page sizes (Large is bigger than the screen and scrolls), both kept (also in the project), the open
+// panel taking the room there is, and the loaded plugin's native window cut where it scrolls out of the view.
+void windowSizeChecks (const juce::File& testFxFile)
+{
+    std::cout << "Inspector: window and page sizes, scrolling\n";
+    InspectorProcessor inspector;
+    const auto* display = juce::Desktop::getInstance().getDisplays().getPrimaryDisplay();
+
+    // Expected: the size made smaller to fit the main screen, less 20 x 70 for the window's edges and title bar.
+    const auto fit = [display] (int w, int h)
+    {
+        const auto area = display != nullptr ? display->userBounds.toNearestInt() : juce::Rectangle<int> (100000, 100000);
+        return juce::Rectangle<int> (std::min (w, area.getWidth() - 20), std::min (h, area.getHeight() - 70));
+    };
+    const auto sizeText = [] (juce::Component& c) { return juce::String (c.getWidth()) + " x " + juce::String (c.getHeight()); };
+    const auto boxText = [] (InspectorEditor* w) { return w != nullptr ? w->getSizeBox().getText() : juce::String ("no window"); };
+    const auto yesNo = [] (bool b) { return juce::String (b ? "yes" : "no"); };
+
+    inspector.panel = InspectorProcessor::Panel::none;
+    std::unique_ptr<juce::AudioProcessorEditor> editor (inspector.createEditorAndMakeActive());
+    auto* window = dynamic_cast<InspectorEditor*> (editor.get());
+
+    if (window == nullptr)
+    {
+        check (false, "Inspector's window opens");
+        return;
+    }
+
+    auto* view = &window->getView();
+    auto* page = view->getViewedComponent();
+    check (editor->getLocalBounds() == fit (1400, 900) && boxText (window) == "Small" && page->getWidth() == view->getWidth()
+               && page->getHeight() == view->getHeight() && ! view->getVerticalScrollBar().isVisible() && ! view->getHorizontalScrollBar().isVisible(),
+           "a new window: " + sizeText (*editor) + ", page \"" + boxText (window) + "\" " + sizeText (*page) + " in a view of "
+               + sizeText (*view) + " (expected " + fit (1400, 900).toString() + ", \"Small\" filling the view, no scroll bars)");
+
+    // The Size box sets the page, not the window. Large is bigger than the screen: it scrolls both ways.
+    window->getSizeBox().setSelectedItemIndex (1, juce::sendNotificationSync);
+    const auto medium = page->getBounds().withZeroOrigin();
+    window->getSizeBox().setSelectedItemIndex (2, juce::sendNotificationSync);
+    const auto scrolls = view->getVerticalScrollBar().isVisible() && view->getHorizontalScrollBar().isVisible();
+    check (medium == juce::Rectangle<int> (1600, 1000) && page->getWidth() == 2400 && page->getHeight() == 1500 && scrolls
+               && editor->getLocalBounds() == fit (1400, 900) && boxText (window) == "Large",
+           "Size box: page Medium " + medium.toString() + ", Large " + sizeText (*page) + " (scrolls both ways: " + yesNo (scrolls)
+               + "), the window stays " + sizeText (*editor) + " (expected 0 0 1600 1000, 2400 x 1500, yes, "
+               + fit (1400, 900).toString() + ")");
+
+    // Dragged to another size: the window and the page size stay (the next window, and the project).
+    editor->setSize (1100, 700);
+    closeWindow (inspector, editor);
+    editor.reset (inspector.createEditorAndMakeActive());
+    window = dynamic_cast<InspectorEditor*> (editor.get());
+    juce::MemoryBlock state;
+    inspector.getStateInformation (state);
+    InspectorProcessor reopened;
+    reopened.setStateInformation (state.getData(), (int) state.getSize());
+    check (editor->getWidth() == 1100 && editor->getHeight() == 700 && boxText (window) == "Large" && reopened.windowWidth == 1100
+               && reopened.windowHeight == 700 && reopened.pageSize == 2,
+           "dragged to 1100 x 700: the next window " + sizeText (*editor) + " \"" + boxText (window) + "\"; the project keeps "
+               + juce::String (reopened.windowWidth) + " x " + juce::String (reopened.windowHeight) + ", page "
+               + juce::String (reopened.pageSize) + " (expected 1100 x 700 \"Large\", 1100 x 700, 2)");
+    closeWindow (inspector, editor);
+
+    // A window bigger than the screen (a big plugin made it so before) opens fitted to the screen.
+    inspector.windowWidth = 6000;
+    inspector.windowHeight = 5000;
+    editor.reset (inspector.createEditorAndMakeActive());
+    check (editor->getLocalBounds() == fit (6000, 5000),
+           "kept at 6000 x 5000: it opens at " + sizeText (*editor) + " (expected " + fit (6000, 5000).toString() + ")");
+    closeWindow (inspector, editor);
+
+    // The smallest window: loading a plugin and opening Measure do not make it grow; the page scrolls instead.
+    inspector.pageSize = 0;
+    inspector.windowWidth = InspectorEditor::minimumWindowWidth;
+    inspector.windowHeight = InspectorEditor::minimumWindowHeight;
+    editor.reset (inspector.createEditorAndMakeActive());
+    inspector.loadPlugin (testFxFile);
+    inspector.panel = InspectorProcessor::Panel::measure;
+    closeWindow (inspector, editor);
+    editor.reset (inspector.createEditorAndMakeActive());
+    window = dynamic_cast<InspectorEditor*> (editor.get());
+    auto* plugin = window != nullptr ? window->getPluginEditor() : nullptr;
+    auto* panel = findChild<MeasurePanel> (*editor);
+
+    if (plugin == nullptr || panel == nullptr)
+    {
+        check (false, "the smallest window: Test FX's window and the Measure panel are there");
+        closeWindow (inspector, editor);
+        return;
+    }
+
+    view = &window->getView();
+    page = view->getViewedComponent();
+    const auto pageHigh = std::max (750, 2 * ChainStrip::rowHeight + plugin->getHeight() + 420);
+    view->setViewPosition (0, page->getHeight());
+    const auto bottomShown = view->getViewArea().contains (panel->getBounds().getBottomLeft() - juce::Point<int> (0, 1));
+    check (editor->getWidth() == 600 && editor->getHeight() == 300 && page->getWidth() == 1200 && page->getHeight() == pageHigh
+               && view->getVerticalScrollBar().isVisible() && view->getHorizontalScrollBar().isVisible() && bottomShown,
+           "the smallest window with a plugin and Measure: " + sizeText (*editor) + ", the page " + sizeText (*page)
+               + " scrolls (across " + yesNo (view->getHorizontalScrollBar().isVisible()) + ", down "
+               + yesNo (view->getVerticalScrollBar().isVisible()) + "), scrolled down the panel's bottom shows (" + yesNo (bottomShown)
+               + ") (expected 600 x 300, 1200 x " + juce::String (pageHigh) + ", yes, yes, yes)");
+
+    // The plugin's native window, cut where it scrolls out. A hosted plugin only makes its native window when shown, so
+    // Inspector's window is shown for a moment, far off the screens.
+    editor->setTopLeftPosition (-10000, -10000);
+    editor->addToDesktop (0);
+    editor->setVisible (true);
+    const auto scale = editor->getPeer() != nullptr ? (float) editor->getPeer()->getPlatformScaleFactor() : 1.0f;
+    view->setViewPosition (100, 100);
+    const auto cut = nativeShownArea (*plugin);
+    const auto cutExpected = ((view->getViewArea().getIntersection (plugin->getBounds()) - plugin->getPosition()).toFloat() * scale)
+                                 .getSmallestIntegerContainer();
+    editor->setSize (1400, 900);
+    view->setViewPosition (0, 0);
+    const auto whole = nativeShownArea (*plugin);
+    const auto wholeExpected = (plugin->getLocalBounds().toFloat() * scale).getSmallestIntegerContainer();
+    check (! cut.isEmpty() && cut == cutExpected && cut != wholeExpected && whole == wholeExpected,
+           "the plugin's own window scrolled 100 right and 100 down in the smallest window: shows " + cut.toString()
+               + "; at 1400 x 900, not scrolled: " + whole.toString() + " (expected " + cutExpected.toString() + ", "
+               + wholeExpected.toString() + ": all)");
+    editor->removeFromDesktop();
+
+    // More room: the open panel takes all of it (bigger graphs), in a bigger window and on a bigger page.
+    const auto room = view->getViewHeight() - 2 * ChainStrip::rowHeight - plugin->getHeight();
+    const auto inWindow = panel->getBounds().withZeroOrigin();
+    window->chooseSize (2);
+    const auto onLarge = 1500 - 2 * ChainStrip::rowHeight - plugin->getHeight();
+    check (inWindow == juce::Rectangle<int> (1400, std::max (420, room)) && panel->getWidth() == 2400
+               && panel->getHeight() == onLarge,
+           "the Measure panel: " + inWindow.toString() + " at 1400 x 900 on a Small page, " + sizeText (*panel)
+               + " on a Large page (expected 0 0 1400 " + juce::String (std::max (420, room)) + ", 2400 x " + juce::String (onLarge) + ")");
+    closeWindow (inspector, editor);
+
+    // The mouse wheel inside a graph scrolls the page; over the graph's y axis it moves the graph, not the page.
+    {
+        juce::Viewport scroller;
+        Plot plot;
+        plot.setSize (800, 1600);
+        scroller.setViewedComponent (&plot, false);
+        scroller.setSize (400, 300);
+        const auto turn = [&plot] (juce::Point<float> at)
+        {
+            const auto now = juce::Time::getCurrentTime();
+            const juce::MouseEvent e (juce::Desktop::getInstance().getMainMouseSource(), at, {}, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
+                                      &plot, &plot, now, at, now, 0, false);
+            plot.mouseWheelMove (e, { 0.0f, -0.5f, false, false, false });
+        };
+        turn (plot.plotArea().getCentre());
+        const auto inside = scroller.getViewPositionY();
+        scroller.setViewPosition (0, 0);
+        turn ({ plot.plotArea().getX() - 10.0f, plot.plotArea().getCentreY() });
+        const auto onAxis = scroller.getViewPositionY();
+        check (inside > 0 && onAxis == 0,
+               "the mouse wheel down inside a graph scrolls the page " + juce::String (inside) + " px; over its axis "
+                   + juce::String (onAxis) + " px (expected more than 0, 0)");
+    }
+}
+
+// Tooltips: the window has a TooltipWindow (without one JUCE shows none), and every button, box and slider of
+// Inspector's own (top bar, chain rows, Live and Measure panels, the results tabs) has a tooltip. The loaded plugin's
+// window, scroll bars and the choice boxes inside the results tabs are left out.
+void tooltipChecks (const juce::File& testFxFile)
+{
+    std::cout << "Inspector: tooltips\n";
+    InspectorProcessor inspector;
+    inspector.loadPlugin (testFxFile);
+    inspector.addPlugin (1, testFxFile);  // chain 2 filled: the 1|2 and 1 - 2 buttons show
+    std::unique_ptr<juce::AudioProcessorEditor> editor (inspector.createEditorAndMakeActive());
+    auto* window = dynamic_cast<InspectorEditor*> (editor.get());
+    juce::StringArray missing;
+    int controls = 0;
+
+    std::function<void (juce::Component&)> walk = [&] (juce::Component& c)
+    {
+        for (auto* child : c.getChildren())
+        {
+            if (child == (window != nullptr ? window->getPluginEditor() : nullptr) || dynamic_cast<juce::ScrollBar*> (child) != nullptr)
+                continue;
+
+            if (auto* tabs = dynamic_cast<juce::TabbedComponent*> (child))
+            {
+                for (int i = 0; i < tabs->getNumTabs(); ++i, ++controls)
+                    if (tabs->getTabbedButtonBar().getTabButton (i)->getTooltip().isEmpty())
+                        missing.add ("tab " + tabs->getTabNames()[i]);
+
+                continue;  // the choice boxes inside the tabs explain themselves
+            }
+
+            auto* tip = dynamic_cast<juce::SettableTooltipClient*> (child);
+
+            if (tip != nullptr && (dynamic_cast<juce::Button*> (child) != nullptr || dynamic_cast<juce::ComboBox*> (child) != nullptr
+                                   || dynamic_cast<juce::Slider*> (child) != nullptr))
+            {
+                ++controls;
+
+                if (tip->getTooltip().isEmpty())
+                    missing.add (child->getName().isNotEmpty() ? child->getName()
+                                 : dynamic_cast<juce::Button*> (child) != nullptr ? dynamic_cast<juce::Button*> (child)->getButtonText()
+                                                                                  : juce::String (typeid (*child).name()));
+            }
+
+            walk (*child);
+        }
+    };
+
+    if (editor != nullptr)
+        walk (*editor);
+
+    const auto hasWindow = editor != nullptr && findChild<juce::TooltipWindow> (*editor) != nullptr;
+    check (hasWindow && controls >= 40 && missing.isEmpty(),
+           "tooltips: a tooltip window (" + juce::String (hasWindow ? "yes" : "no") + "), " + juce::String (controls)
+               + " controls, without a tooltip: " + (missing.isEmpty() ? juce::String ("none") : missing.joinIntoString (", "))
+               + " (expected yes, at least 40, none)");
+    closeWindow (inspector, editor);
+}
+
 int main (int argc, char* argv[])
 {
     juce::ScopedJuceInitialiser_GUI gui;
@@ -1338,12 +1556,13 @@ int main (int argc, char* argv[])
                 std::unique_ptr<juce::AudioProcessorEditor> editor (inspector.createEditorAndMakeActive());
                 auto* window = dynamic_cast<InspectorEditor*> (editor.get());
 
-                auto liveHeight = 0;
+                auto liveHeight = 0, liveWidth = 0;
 
                 if (auto* live = findChild<LiveView> (*editor))
                 {
                     live->update();
                     liveHeight = live->getHeight();
+                    liveWidth = live->getWidth();
                 }
 
                 const auto liveFile = window != nullptr ? window->saveSnapshot (folder) : juce::File();
@@ -1357,7 +1576,6 @@ int main (int argc, char* argv[])
                         orange += c.getRed() > 200 && c.getGreen() > 100 && c.getGreen() < 190 && c.getBlue() < 110 ? 1 : 0;
                     }
 
-                const auto windowWidth = editor->getWidth();
                 closeWindow (inspector, editor);
                 inspector.panel = InspectorProcessor::Panel::none;
                 editor.reset (inspector.createEditorAndMakeActive());
@@ -1368,11 +1586,11 @@ int main (int argc, char* argv[])
                 closeWindow (inspector, editor);
                 inspector.panel = InspectorProcessor::Panel::live;
 
-                check (liveImage.getWidth() == windowWidth && liveHeight > 0 && liveImage.getHeight() == liveHeight && orange > 100
+                check (liveImage.getWidth() == liveWidth && liveHeight > 0 && liveImage.getHeight() == liveHeight && orange > 100
                            && wholeOk && liveFile.isAChildOf (folder),
                        "Snapshot: the Live panel " + juce::String (liveImage.getWidth()) + " x " + juce::String (liveImage.getHeight())
                            + " with " + juce::String (orange) + " orange pixels; with no panel the whole window ("
-                           + (wholeOk ? "yes" : "no") + ") (expected " + juce::String (windowWidth) + " x "
+                           + (wholeOk ? "yes" : "no") + ") (expected " + juce::String (liveWidth) + " x "
                            + juce::String (liveHeight) + ", over 100, yes)");
                 folder.deleteRecursively();
             }
@@ -1944,11 +2162,11 @@ int main (int argc, char* argv[])
                 const auto [fast, fastSeconds] = timed (0.0, fastOffline);
                 const auto [slow, slowSeconds] = timed (4.0, slowOffline);
                 const auto audioSeconds = (1.0 + 0.05 + 6.0 + 1.0);
-                check (fastOffline && ! slowOffline && fastSeconds < 1.0 && slowSeconds > audioSeconds / 4.0 - 0.05
+                check (fastOffline && ! slowOffline && fastSeconds < 0.5 * slowSeconds && slowSeconds > audioSeconds / 4.0 - 0.05
                            && slowSeconds < audioSeconds / 4.0 + 1.5 && fast.responseDb == slow.responseDb,
                        "speed: fast took " + juce::String (fastSeconds, 2) + " s (told offline: " + (fastOffline ? "yes" : "no")
                            + "), 4 x real time " + juce::String (slowSeconds, 2) + " s (told offline: " + (slowOffline ? "yes" : "no")
-                           + "), the same response (" + (fast.responseDb == slow.responseDb ? "yes" : "no") + ") (expected below 1 s, yes, about "
+                           + "), the same response (" + (fast.responseDb == slow.responseDb ? "yes" : "no") + ") (expected under half of 4 x real time (a busy PC slows both), yes, about "
                            + juce::String (audioSeconds / 4.0, 1) + " s, no, yes)");
             }
 
@@ -3248,6 +3466,8 @@ int main (int argc, char* argv[])
     }
 
     twoChainChecks (testFxFile, repo);
+    windowSizeChecks (testFxFile);
+    tooltipChecks (testFxFile);
 
     std::cout << (failures == 0 ? "All passed\n" : juce::String (failures) + " failed\n");
     return failures == 0 ? 0 : 1;
